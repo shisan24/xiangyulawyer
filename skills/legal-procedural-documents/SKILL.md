@@ -1,6 +1,6 @@
 ---
 name: legal-procedural-documents
-description: 答辩、上诉、再审、反诉、保全、申请执行等程序文书；核程序要件、救济目标、事实与期限来源。
+description: 答辩、上诉、再审、反诉、保全、执行、送达地址确认等程序文书；核程序要件、救济目标、事实与期限来源。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # legal-procedural-documents
 
-**适用场景**：答辩、上诉、再审、反诉、保全、申请执行等程序文书；核程序要件、救济目标、事实与期限来源。
+**适用场景**：答辩、上诉、再审、反诉、保全、执行、送达地址确认等程序文书；核程序要件、救济目标、事实与期限来源。
 
 ## 方法框架
 

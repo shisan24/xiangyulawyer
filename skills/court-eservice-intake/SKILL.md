@@ -12,6 +12,8 @@ source: https://github.com/shisan24/xiangyulawyer
 
 **适用场景**：收到法院送达短信/链接、起诉状、传票时：浏览器直读、签收红线、取回清单、关联检索。
 
-## 方法框架
+# 法院电子送达与应诉启动
+**材料闸门**：送达批次常有多份文书，逐份下载、逐份读完并登记清点表（含未送达成功的项）；清点表仍有未读、部分或缺失时不出应诉方案，规则见 `HERMES_HOME/lawyer-os/material-read-gate.md`。
 
-本技能的具体工作流程与检查清单在作者本地环境中持续迭代，公开版本仅提供定位说明：触发条件见上方 description；适用阶段、输入材料、交付物形态请按个案确定。如需完整方法，请联系作者。
+## 一、送达链接可以直接看——不要报告“打不开”
+- 用真实浏览器加载（playwright 工具）：`init_browser(url)` → `get_text_snapshot` / `get_screenshot`（结构复杂时用 `get_full_snapshot`）；

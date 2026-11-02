@@ -291,6 +291,9 @@ def scan(folder: str, since_hours: int, use_state: bool, limit: int,
                 "subject": subject or "(无主题)",
                 "message_id": str(hdr.get("Message-ID") or ""),
                 "unread": not any(f == b"\\Seen" for f in flags),
+                # \Answered＝用户已在邮箱端回复该邮件，即该件已由用户手动改定并回复，
+                # 视为收口；不再按回执指纹要求其重绑、不再挂待处理（2026-11-02 用户规则）。
+                "answered": any(f == b"\\Answered" for f in flags),
                 "size": size,
                 "attachments": attachments,
                 "saved_attachments": saved_files,
@@ -396,6 +399,15 @@ def commit_per_item(entry):
     pending = [x for x in (entry.get("pending") or []) if int(x.get("uid", 0) or 0) > delivered]
     registered, remaining = [], []
     for item in pending:
+        # 用户已在邮箱端回复（\Answered）＝该件已手动改定并回复，视为收口：
+        # 不再因回执指纹随 WPS 重存而 stale 就一直挂待处理（2026-11-02 用户规则）。
+        if item.get("answered"):
+            registered.append({
+                "uid": item.get("uid"), "state": "answered_closed",
+                "folders": [Path(p).parent.name for p in (item.get("saved_attachments") or []) if p],
+                "folder_states": ["answered" for _ in (item.get("saved_attachments") or [])],
+            })
+            continue
         # 一封邮件可能带多个附件、分属不同事项目录。此前只取 dirs[0]，首目录有终态回执
         # 就把整封记为已送达，其余附件未处理也不会再提醒（2026-10-24 复核 C07）。
         dirs = list(dict.fromkeys(Path(p).parent for p in (item.get("saved_attachments") or []) if p))
@@ -447,6 +459,8 @@ def render_md(result: dict) -> str:
         lines.append(f"## 补报（此前扫描未送达 {len(prev)} 封，须并入本轮处理）")
         for i in prev:
             flag = "未读" if i["unread"] else "已读"
+            if i.get("answered"):
+                flag += "　**邮件端已回复＝已手动改定并回复，按收口处理**"
             att = f"　附件：{'、'.join(i['attachments'])}" if i["attachments"] else ""
             lines.append(f"- **{i['subject']}**")
             lines.append(f"  - 发件人：{i['from_name']} <{i['from_addr']}>　{i['date']}　{flag}{att}")

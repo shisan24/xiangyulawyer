@@ -1,7 +1,7 @@
 # © 2026 xiangyulawyer · github.com/shisan24/xiangyulawyer · 未经许可不得转载，引用请署名
 """
 Memory Health Check v4 — 严格按照 hermes-memory 三层记忆架构
-架构: Built-in MEMORY.md ($分隔) + L2 ByteRover/ChromaDB + L3 state.db
+架构: Built-in MEMORY.md ($分隔) + L2 ChromaDB + L3 state.db
 参考: hermes-memory/references/three-layer-memory-v2.md
        hermes-memory/references/importance-levels.md
        hermes-memory/references/memory-slimming-workflow.md
@@ -84,32 +84,10 @@ try:
         )
 
     # ═══════════════════════════════════════
-    #  L2: ByteRover Context Tree + ChromaDB
-    # ═══════════════════════════════════════
+    #  L2: ChromaDB
     l2 = {}
-    # ByteRover CT
-    brv_ct = "[本地路径]"
-    manifest_path = os.path.join(brv_ct, "_manifest.json")
-    brv_ok = os.path.isdir(brv_ct)
-    l2["byterover_ct"] = brv_ok
-    if brv_ok:
-        if os.path.exists(manifest_path):
-            try:
-                with open(manifest_path, encoding="utf-8") as f:
-                    manifest = json.load(f)
-                l2["brv_active_context"] = len(manifest.get("active_context", []))
-                l2["brv_total_tokens"] = manifest.get("total_tokens", "?")
-                l2["brv_files"] = sum(1 for _ in glob.glob(os.path.join(brv_ct, "*.md")))
-                if l2["brv_active_context"] == 0:
-                    status["alerts"].append("WARNING: ByteRover active_context 为空 — dream 未执行或 review 未通过")
-            except:
-                l2["brv_active_context"] = "parse_error"
-        else:
-            l2["brv_active_context"] = "no_manifest"
-    else:
-        status["alerts"].append("WARNING: ByteRover Context Tree 不存在 ([本地路径])")
-        status["healthy"] = False
 
+    # ChromaDB
     # ChromaDB
     chroma_dir = os.path.expanduser("[本地路径]")
     l2["chromadb"] = os.path.isdir(chroma_dir)
@@ -196,7 +174,7 @@ if builtin:
             print(f"  §{s['idx']}: {len(s['preview'])}c \"{s['preview']}\"")
 
 l2 = status.get("l2_knowledge", {})
-print(f"L2: CT={'OK' if l2.get('byterover_ct') else 'MISSING'} Chroma={'OK' if l2.get('chromadb') else 'MISSING'} BM25={'OK' if l2.get('bm25_pickle') else 'MISSING'}")
+print(f"L2: Chroma={'OK' if l2.get('chromadb') else 'MISSING'} BM25={'OK' if l2.get('bm25_pickle') else 'MISSING'}")
 
 l3 = status.get("l3_context", {})
 print(f"L3: state.db={'OK' if l3.get('state_db_exists') else 'MISSING'} WAL={l3.get('wal_bytes',0)}B")

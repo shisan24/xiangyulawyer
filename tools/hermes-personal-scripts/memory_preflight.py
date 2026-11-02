@@ -401,7 +401,19 @@ def main() -> int:
         info[name] = {"chars_normalized": len(text_norm), "chars_raw": len(text_crlf),
                       "bytes": len(raw_bytes), "limit": limit, "threshold": thr}
         if len(text_norm) > thr:
-            capacity_problems.append(f"{name} {len(text_norm)}/{limit} 超过检查阈值 {thr}")
+            # v2.5（2026-10-29）：USER.md 长期贴在软阈上但不再增长时只记录，不重复计入 problems。
+            # 实测：USER 金额/金额（超软阈 47 字符）自 10-28 起每小时命中，每日 4 次唤醒预算被它独吞，
+            # 而 MEMORY 自 金额 涨到 金额 这段真正需要分流的时间窗内已无预算可用（cron 只回 hold_budget）。
+            # 95% 硬阈仍无条件报警；有新增时照旧报警。
+            _user_drift = (
+                name == "USER.md"
+                and not state_broken
+                and len(text_norm) < int(limit * 0.95)
+                and _as_int(((state.get("info") or {}).get("USER.md") or {}).get("chars_raw"), -1)
+                == len(text_crlf)
+            )
+            if not _user_drift:
+                capacity_problems.append(f"{name} {len(text_norm)}/{limit} 超过检查阈值 {thr}")
 
     health, detail = doctor()
     health_verified = health in ("ok", "degraded")

@@ -241,55 +241,8 @@ class HybridSearch:
         self._rebuild_bm25_from_chroma()
 
     def rebuild_all(self):
-        """清空 ChromaDB 并从 ByteRover context-tree 重建"""
-        try:
-            self.client.delete_collection(COLLECTION_NAME)
-        except Exception:
-            pass
-        self.collection = self.client.create_collection(
-            COLLECTION_NAME, embedding_function=self.ef
-        )
-        self._sync_from_brv()
-        self._load_bm25_index()
-
-    def _sync_from_brv(self):
-        """从 ByteRover context-tree 同步到 ChromaDB（含分块）"""
-        ct = os.path.join(os.getcwd(), ".brv", "context-tree")
-        if not os.path.isdir(ct):
-            print(f"[sync] context-tree not found", file=sys.stderr)
-            return
-        docs = []
-        for root, _, files in os.walk(ct):
-            for f in files:
-                if not f.endswith(".md") or f.startswith("_"):
-                    continue
-                if f.endswith(".abstract.md") or f.endswith(".overview.md"):
-                    continue
-                path = os.path.join(root, f)
-                rel = os.path.relpath(path, ct)
-                try:
-                    content = open(path, encoding="utf-8").read()
-                except Exception:
-                    continue
-                title = rel.replace(".md", "").replace("/", " > ").replace("\\", " > ")
-                # 长文档分块
-                chunks = chunk_text(content)
-                for ci, chunk in enumerate(chunks):
-                    chunk_id = f"{rel}#{ci}" if len(chunks) > 1 else rel
-                    chunk_title = f"{title} [{ci+1}/{len(chunks)}]" if len(chunks) > 1 else title
-                    docs.append({
-                        "id": chunk_id.replace("\\", "/"),
-                        "content": chunk,
-                        "metadata": {"path": rel, "title": chunk_title, "source": "brv",
-                                     "chunk_index": ci, "total_chunks": len(chunks)},
-                    })
-        if docs:
-            self.collection.add(
-                documents=[d["content"] for d in docs],
-                metadatas=[d["metadata"] for d in docs],
-                ids=[d["id"] for d in docs],
-            )
-        print(f"[sync] {len(docs)} chunks from ByteRover CT", file=sys.stderr)
+        """Rebuild BM25 index from existing ChromaDB."""
+        self._rebuild_bm25_from_chroma()
 
 
 # ========== CLI ==========

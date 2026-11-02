@@ -1,6 +1,5 @@
 # © 2026 xiangyulawyer · github.com/shisan24/xiangyulawyer · 未经许可不得转载，引用请署名
-"""Local L2 Memory MCP Server — wraps hybrid_search.py + direct ChromaDB access.
-Replaces V3 ByteRover as the L2 Knowledge layer. All local, no cloud."""
+"""Local L2 Memory MCP Server — wraps hybrid_search.py + direct ChromaDB access. All local, no cloud."""
 import json, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

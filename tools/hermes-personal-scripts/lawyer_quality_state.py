@@ -35,6 +35,30 @@ def read_object(path, *, missing=None):
     return data
 
 
+def _material_gate_path():
+    """从本机活动宿主定位检查器，不接受凭据自报脚本路径。"""
+    return Path(__file__).resolve().parent.parent/'lawyer-os/scripts/material_read_gate_check.py'
+
+
+def validate_material_evidence(evidence_path, *, scope_dir, table_path):
+    """共享阅读凭据验证入口；登记/续办/发送调用方须显式指定预期范围。
+
+    此函数只检查来源、范围和字节版本，不宣称材料已被理解或法律判断正确。
+    每次读取现役检查器，避免长期进程沿用升级前的内存副本。
+    """
+    import importlib.util
+    gate_path = _material_gate_path()
+    spec = importlib.util.spec_from_file_location('hermes_material_gate_evidence', gate_path)
+    if spec is None or spec.loader is None:
+        raise ValueError('材料检查器无法加载')
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+        return module.validate_material_evidence(evidence_path, scope_dir=scope_dir, table_path=table_path)
+    except (OSError, ValueError, AttributeError) as exc:
+        raise ValueError('材料凭据验证失败：' + str(exc)) from exc
+
+
 @contextmanager
 def file_lock(path, timeout=15):
     """OS-owned lock; a process exit releases it. No stale-file deletion."""
@@ -130,6 +154,39 @@ def merge_items(path, updates):
     return data
 
 
+# 各 profile 的产物角色与摘要键。contract 与历史行为完全一致；
+# 新增 profile 只在这里登记，不改校验逻辑（2026-10-30 参数化）。
+# roles 对应 gate.json 的 artifacts[].role，hashes 对应 artifact_hashes 的键。
+PROFILE_ARTIFACTS = {
+    "contract":   {"roles": ("path", "expected", "ledger"),   "hashes": ("document", "clean", "ledger")},
+    "litigation": {"roles": ("path", "expected"),             "hashes": ("document", "clean")},
+    "opinion":    {"roles": ("path",),                        "hashes": ("document",)},
+    "research":   {"roles": ("path",),                        "hashes": ("document",)},
+    "common":     {"roles": ("path",),                        "hashes": ("document",)},
+}
+
+
+# 各 profile 应有的必需检查集，与 case_gate.py 的 PROFILES 必须一致（两边同改）。
+# 有此表才能发现「门禁报告被改过」或「虚构一个检查充数」——不能只信报告自报的 required_checks。
+PROFILE_REQUIRED = {
+    "common":     ["file_integrity", "placeholder_scan"],
+    "contract":   ["file_integrity", "placeholder_scan", "font_regression", "accepted_text",
+                   "reject_restore", "whole_paragraph_deletion", "specialist_audit"],
+    "litigation": ["file_integrity", "placeholder_scan", "numbering_sequence",
+                   "party_amount_consistency"],
+    "opinion":    ["file_integrity", "placeholder_scan", "citation_slot", "conclusion_basis"],
+    "research":   ["file_integrity", "placeholder_scan", "citation_slot", "source_list"],
+}
+
+
+def profile_spec(profile):
+    """取 profile 的产物规格；未登记即拒绝（不能凭未知 profile 正式登记）。"""
+    spec = PROFILE_ARTIFACTS.get(profile)
+    if spec is None:
+        raise ValueError("未登记的 profile: %r（可登记：%s）" % (profile, ",".join(sorted(PROFILE_ARTIFACTS))))
+    return spec
+
+
 def validate_gate(gate_path, folder, register=False):
     """Bind the recorded engineering check to the current artifact bytes.
 
@@ -141,7 +198,11 @@ def validate_gate(gate_path, folder, register=False):
     register=False 用于「历史读取」：旧门禁缺 release_ready 字段时不拒绝，
     但返回 full_binding_verified=False，调用方不得据此升级为当前完成。
     """
-    folder=Path(folder).resolve();gate_path=Path(gate_path).resolve()
+    folder=Path(folder).resolve();gate_path=Path(gate_path)
+    # 回执里可能存的是相对附件目录的路径（mark_handled 以目录为 cwd 传入时）。
+    # 相对路径必须锚在附件目录上解析，否则换个 cwd 读回执就判成「回执读取异常」（2026-10-30 实测）。
+    if not gate_path.is_absolute():gate_path=folder/gate_path
+    gate_path=gate_path.resolve()
     if not gate_path.is_relative_to(folder):raise ValueError('Gate outside attachment folder')
     raw=gate_path.read_bytes()
     try:
@@ -150,36 +211,47 @@ def validate_gate(gate_path, folder, register=False):
         raise ValueError("Gate unreadable")
     if gate.get('ok') is not True or not gate.get('sha256') or not gate.get('path'):raise ValueError('Gate not passed or not bound to an artifact')
     release=gate.get('release_ready')
-    role_of={'path':'document','expected':'clean','ledger':'ledger'}
+    profile=gate.get('profile') or 'contract'
+    spec=PROFILE_ARTIFACTS.get(profile) or PROFILE_ARTIFACTS['contract']
+    role_of=dict(zip(spec['roles'],spec['hashes']))
     recorded=gate.get('artifact_hashes') or {}
     if not isinstance(recorded,dict):raise ValueError('artifact_hashes 必须是对象')
     if register:
         if release is not True:
             raise ValueError('正式登记要求 release_ready is True（实得 %r）' % (release,))
-        if gate.get('profile') != 'contract':
-            raise ValueError('正式合同登记要求 profile=contract（实得 %r）' % (gate.get('profile'),))
+        if profile not in PROFILE_ARTIFACTS:
+            raise ValueError('正式登记要求已登记的 profile（实得 %r；可登记：%s）' % (profile,','.join(sorted(PROFILE_ARTIFACTS))))
         required=gate.get('required_checks') or []
+        expected=PROFILE_REQUIRED.get(profile)
+        if expected is not None and list(required)!=list(expected):
+            raise ValueError('门禁自报的检查集与固定表不符（profile=%s）：自报 %s，应为 %s'
+                             % (profile,','.join(map(str,required)) or '(空)',','.join(expected)))
         if not required:
             raise ValueError('门禁未声明 required_checks，不能作为正式放行证据')
         states={c.get('id'):c.get('status') for c in gate.get('checks',[]) if isinstance(c,dict)}
-        not_passed=[r for r in required if states.get(r)!='pass']
+        # 已被复核豁免的 warn 视为满足（Codex 第二轮：生成端豁免了，登记端却不认，等于豁免无效）
+        _waived=set((gate.get('warn_waivers') or {}).keys())
+        not_passed=[r for r in required
+                    if states.get(r)!='pass' and not (states.get(r)=='warn' and r in _waived)]
         if not_passed:
             raise ValueError('必需检查未通过或缺失：%s' % ','.join(map(str,not_passed)))
-        missing=[r for r in ('document','clean','ledger') if not recorded.get(r)]
+        missing=[r for r in spec['hashes'] if not recorded.get(r)]
         if missing:
-            raise ValueError('正式登记要求三件套摘要齐全，缺：%s' % ','.join(missing))
+            raise ValueError('正式登记要求产物摘要齐全（profile=%s），缺：%s' % (profile,','.join(missing)))
     elif release is False:
         raise ValueError('Gate 未达正式放行条件（release_ready=false）：存在未认证检查或缺必需项')
     if gate.get('specialist_missing'):
         raise ValueError('专项门禁缺必需检查：%s' % ','.join(map(str, gate['specialist_missing'])))
     if any(c.get('status')=='fail' for c in gate.get('checks',[]) if isinstance(c,dict)):raise ValueError('Gate contains failed checks')
     artifacts=[]
-    for key in ('path','expected','ledger'):
+    for key in spec['roles']:
         if not gate.get(key):
             if register and key!='path':raise ValueError('正式登记要求门禁绑定 %s' % key)
             continue
-        p=Path(gate[key]).resolve()
-        if not p.is_relative_to(folder) or not p.is_file():raise ValueError('Artifact missing or outside attachment folder')
+        # 相对路径按案卷根锚定，不按当前工作目录（2026-10-30 中期验收发现：CWD 不同则误报缺失）
+        raw_p=Path(gate[key])
+        p=(raw_p if raw_p.is_absolute() else folder/raw_p).resolve()
+        if not p.is_relative_to(folder) or not p.is_file():raise ValueError('Artifact missing or outside attachment folder: %s' % gate[key])
         digest=hashlib.sha256(p.read_bytes()).hexdigest()
         if key=='path' and digest!=gate['sha256']:raise ValueError('Artifact changed since gate; preserve user version')
         want=recorded.get(role_of[key])
@@ -188,9 +260,10 @@ def validate_gate(gate_path, folder, register=False):
         if register and not want:
             raise ValueError('%s 无门禁摘要，不能作为正式放行证据' % key)
         artifacts.append({'role':key,'path':str(p),'sha256':digest,'hash_matches_gate':bool(want) and digest==want})
-    full=release is True and all(recorded.get(r) for r in ('document','clean','ledger')) \
+    full=release is True and all(recorded.get(r) for r in spec['hashes']) \
          and all(a['hash_matches_gate'] for a in artifacts)
     return {'gate_path':str(gate_path),'gate_sha256':hashlib.sha256(raw).hexdigest(),
+            'profile':profile,'required_roles':list(spec['roles']),
             'artifacts':artifacts,'release_ready':release,
             'gate_has_release_field':'release_ready' in gate,
             'full_binding_verified':bool(full)}
@@ -224,7 +297,9 @@ def inspect_receipt(folder):
         if not isinstance(bound,dict) or not isinstance(bound.get('artifacts'),list) or not bound['artifacts']:
             raise ValueError('Invalid version evidence')
         for item in bound['artifacts']:
-            artifact=Path(item['path']).resolve()
+            artifact=Path(item['path'])
+            if not artifact.is_absolute():artifact=folder/artifact
+            artifact=artifact.resolve()
             if not artifact.is_relative_to(folder.resolve()):
                 raise ValueError('Receipt artifact outside attachment folder')
             if not artifact.is_file() or hashlib.sha256(artifact.read_bytes()).hexdigest()!=item.get('sha256'):
@@ -234,9 +309,11 @@ def inspect_receipt(folder):
             # 标记只作历史信息：当前状态由回读门禁重新计算（2026-10-25 复核 3 的 Q2）。
             gp=bound.get('gate_path'); gs=bound.get('gate_sha256')
             roles={a.get('role') for a in (bound.get('artifacts') or [])}
-            if not gp or not gs or roles!={'path','expected','ledger'}:
+            # 角色集合按 profile 取；旧回执没有 required_roles 时按 contract 三件套（兼容）
+            want_roles=set(bound.get('required_roles') or ('path','expected','ledger'))
+            if not gp or not gs or roles!=want_roles:
                 result['version_state']='binding_incomplete'
-            elif not Path(gp).is_file():
+            elif not (Path(gp) if Path(gp).is_absolute() else folder/Path(gp)).is_file():
                 result['version_state']='gate_missing'
             else:
                 try:

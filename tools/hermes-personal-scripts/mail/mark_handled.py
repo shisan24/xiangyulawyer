@@ -27,6 +27,13 @@ from lawyer_quality_state import atomic_json, file_lock, validate_gate
 CN_TZ = timezone(timedelta(hours=8))
 
 
+try:
+    from receipt_lock import ReceiptLock
+except ImportError:  # 直接运行脚本时，脚本目录即 sys.path 首位
+    import sys as _s, os as _o
+    _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))
+    from receipt_lock import ReceiptLock
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -111,6 +118,27 @@ def qa_binds_artifacts(qa_path, bound):
     return True, ""
 
 
+def qa_evidence_check(qa_path):
+    """对外交付前的三项最低证据（2026-10-30 加）。
+
+    qa_binds_artifacts 只证「核的是同一版」；这三项证「谁核的、有没有独立执行、致命项关了没有」。
+    只在 delivered 之前启用，不阻断 qa_passed——历史 qa 没有这些字段，不能一刀切。
+    """
+    if not qa_path or not Path(qa_path).exists():
+        return False, ["qa 文件不存在"]
+    text = Path(qa_path).read_text(encoding="utf-8", errors="replace")
+    missing = []
+    # 冒号后必须有实质内容：只留「独立执行记录：」这个标签、后面空着，等于没记录（2026-10-30 Codex 审查指出）
+    # 只认同一行内的内容：用 [^\n] 而不是 \s，否则「标签+空行」会匹配到下一行正文而误判为已填
+    if not re.search(r"复核方[：:][^\n]*?(模型|独立上下文)", text):
+        missing.append("复核方身份（模型／独立上下文）")
+    if not re.search(r"独立执行记录[：:][ \t]*[^\s][^\n]{3,}", text):
+        missing.append("独立执行记录（会话 ID 或调用凭据，不能留空）")
+    if re.search(r"🔴[^\n]*仍存在", text):
+        missing.append("仍有 🔴 致命项未关闭")
+    return (not missing), missing
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("folder", help="邮件附件目录")
@@ -124,6 +152,15 @@ def main(argv=None):
     ap.add_argument("--preview", action="store_true")
     a = ap.parse_args(argv)
     folder = Path(a.folder).expanduser().resolve()
+    # 相对路径按案卷根锚定，不按当前工作目录（2026-10-30 全链路测试：CWD 不同则误报「文件不存在」）
+    def _anchor(v):
+        if not v:
+            return v
+        pp = Path(v).expanduser()
+        return str(pp if pp.is_absolute() else folder / pp)
+    a.gate = _anchor(a.gate)
+    a.qa = _anchor(a.qa)
+    a.delivered_evidence = _anchor(a.delivered_evidence)
     try:
         if not folder.is_dir():raise ValueError(f"目录不存在：{folder}")
         if a.status=="completed" and not a.gate:raise ValueError("completed必须提供--gate；不得仅凭生成文件记完成")
@@ -137,8 +174,12 @@ def main(argv=None):
                 # 回读却判 declined_unverified（2026-10-25 复核 3）。
                 raise ValueError("--decision-basis 的对象与理由都不能为空")
         bound=validate_gate(a.gate,folder,register=True) if a.status=="completed" else None
-        if bound and {x['role'] for x in bound['artifacts']}!={'path','expected','ledger'}:
-            raise ValueError("完成回执必须绑定修订/批注版、净版基线与台账三件套")
+        if bound:
+            want=set(bound.get('required_roles') or ())
+            got={x['role'] for x in bound['artifacts']}
+            if got!=want:
+                raise ValueError("完成回执绑定的产物与 profile=%s 要求不符（应含 %s，实得 %s）"
+                                 % (bound.get('profile'),','.join(sorted(want)),','.join(sorted(got))))
 
         # 状态机
         if a.status == "partial":
@@ -155,15 +196,35 @@ def main(argv=None):
             if a.delivered_evidence:
                 if state != "qa_passed":
                     raise ValueError("delivered 之前必须先到 qa_passed（提供 --qa）")
+                ok2, miss2 = qa_evidence_check(a.qa)
+                if not ok2:
+                    raise ValueError("对外交付前复核证据不全：%s" % "；".join(miss2))
                 if not Path(a.delivered_evidence).exists():
                     raise ValueError("发送凭据不存在：%s" % a.delivered_evidence)
                 state = "delivered"
 
+        _prev={}
+        _rp=folder/"_处理回执.json"
+        if _rp.is_file():
+            try:
+                _prev=json.loads(_rp.read_text(encoding="utf-8-sig"))
+            except Exception:
+                _prev={}
         rec={"schema":"mail-handled/v2", "handled_at":datetime.now(CN_TZ).isoformat(timespec="seconds"),
              "status":a.status,"note":a.note,"by":"hermes-cron","resume":a.resume,
              "version_evidence":bound,"stage":"local_delivered" if bound else "in_progress",
              "external_delivery_verified": state == "delivered",
              "state": state, "blocked_reason": blocked_reason}
+        if a.qa:
+            # 记下复核记录位置，供发送端与回读端直接取用（2026-10-30：此前回执不存 qa 路径，发送端无从校验）
+            rec["qa_path"] = a.qa
+        # 投递历史必须跨重建保留：否则重跑一次登记就把 deliveries 清空，防重完全失效（Codex 审查第 3 条）
+        if _prev.get("deliveries"):
+            rec["deliveries"] = _prev["deliveries"]
+        if _prev.get("delivered_at"):
+            rec["delivered_at"] = _prev["delivered_at"]
+        if _prev.get("delivered_by"):
+            rec["delivered_by"] = _prev["delivered_by"]
         if bound:
             # 只有走过 register=True 的完整门禁校验才写这个标记；
             # 回读端据此区分「当前完成」与「历史记录」（复核 2 的 Q2）。
@@ -178,7 +239,9 @@ def main(argv=None):
                                         "sha256": sha256_file(a.delivered_evidence)}
         if a.preview:print(json.dumps(rec,ensure_ascii=False,indent=2));return 0
         p=folder/"_处理回执.json"
-        with file_lock(folder/".handled.lock"):
+        # 与 send_checked 共用同一把锁（同一路径、同为 OS 级）：两把不同的锁等于没有互斥
+        # Codex 第二轮探针 24/27 的根因就是此处用 .handled.lock、发送端用 _处理回执.json.lock
+        with file_lock(folder/"_处理回执.json.lock"):
             if p.exists():
                 old=p.read_bytes()
                 history=folder/"_回执历史";history.mkdir(exist_ok=True)

@@ -12,6 +12,9 @@ source: https://github.com/shisan24/xiangyulawyer
 
 **适用场景**：Use for criminal funds docs and linked civil-case review.
 
+# 刑事资金文书与关联民事材料审查
+材料闸门：银行流水、凭证、说明材料逐份读完并登记清点表，扫描件与手写单据回图核对；清点表有未读、部分或缺失时不出情况说明与关联分析。规则见 `HERMES_HOME/lawyer-os/material-read-gate.md`。
+
 ## 适用场景
 - 录音要求、财务口径、银行流水和司法会计鉴定请求同时存在的材料包。
 本技能处理的是事实、来源、证据层级和交付一致性，不替办案机关作犯罪认定。

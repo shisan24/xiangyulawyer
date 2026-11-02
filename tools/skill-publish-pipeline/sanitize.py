@@ -25,16 +25,16 @@ def _skip_name(fn):
 # ---------- 一、标识符层（正则，最高确定性） ----------
 MECH_RULES = [
     ("apikey",   r"(?:sk-[A-Za-z0-9_\-]{16,}|gho_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}"
-                 r"|AIza[0-9A-Za-z_\-]{30,}|Bearer\s+[A-Za-z0-9_\-\.]{20,})", "【密钥已移除】"),
+                 r"|AIza[0-9A-Za-z_\-]{30,}|Bearer\s+[A-Za-z0-9_\-\.]{20,})", "已移除"),
     ("idcard",   r"(?<!\d)\d{17}[\dXx](?!\d)", "【身份证号】"),
     ("mobile",   r"(?<!\d)1[3-9]\d{9}(?!\d)", "【手机号】"),
     ("bankcard", r"(?<!\d)\d{16,19}(?!\d)", "【银行卡号】"),
     ("uscc",     r"(?<![0-9A-HJ-NPQRTUWXY])[0-9A-HJ-NPQRTUWXY]{18}(?![0-9A-HJ-NPQRTUWXY])",
                  "【统一社会信用代码】"),
     ("caseno",   r"[（(]\d{4}[）)][^，。；、\s]{0,40}?号", "【案号】"),
-    ("email",    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "【邮箱】"),
+    ("email",    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "邮箱"),
     ("landline", r"(?<!\d)0\d{2,3}[- ]?\d{7,8}(?!\d)", "【固定电话】"),
-    ("ipv4",     r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", "【IP】"),
+    ("ipv4",     r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", "本机地址"),
     ("wxid",     r"(?:wxid_[A-Za-z0-9_\-]+|@im\.bot)", "【微信ID】"),
     # 本机绝对路径（含用户名）→ 统一占位
     ("localpath", r"(?:[A-Za-z]:\\{1,2}(?:Users|Desktop|data|Hermes|xwechat|tools|AI-Caches)"
@@ -47,24 +47,24 @@ MECH_RULES = [
     ("homedir", r"~[\\/][^\s\"'，。）;；)】`]*", "[本地路径]"),
     # 公文/鉴定/请示类文号（〔20xx〕…号；此前只匹配圆括号案号，漏方括号文号）
     ("docnum", r"[〔\[【]\d{4}[〕\]】][^\s，。；、]{0,30}?号", "【文号】"),
-    # 千分位金额与"亿"级金额：真实交易金额常写成 【金额】 / 【金额】
-    ("money", r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?(?:\s*(?:元|万元|亿元))?", "【金额】"),
-    ("money_yi", r"\d+(?:\.\d+)?\s*亿(?:元)?", "【金额】"),
+    # 千分位金额与"亿"级金额：真实交易金额常写成 金额 / 金额
+    ("money", r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?(?:\s*(?:元|万元|亿元))?", "金额"),
+    ("money_yi", r"\d+(?:\.\d+)?\s*亿(?:元)?", "金额"),
     # 正斜杠盘符路径（[本地路径] ；此前 drivepath 只匹配反斜杠，整类漏掉）
     ("winpath_fwd", r"(?<![\[本地路径])[A-Za-z]:/[^\s\"'，。）;；`】)]*", "[本地路径]"),
     # 密钥/口令赋值：含裸 hex token（sk-/gho_/AIza 之外的一整类，实测漏过活密钥；大小写不敏感）
     ("secret_assign", r"((?i:token|key|secret|password|passwd|access[_-]?token|api[_-]?key)"
-                      r"\s*[:=]\s*[\"'])[^\"'\s]{12,}([\"'])", r"\1【密钥已移除】\2"),
-    # 掩码/截断邮箱（`【邮箱】` 这类：前缀+域名已足以指向具体个人）
-    ("email_masked", r"[A-Za-z0-9._%+-]{1,}[…\.]{1,}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "【邮箱】"),
-    # 户/套/幢/栋 等个案标的数量（不加汉字负向断言：`【数量】旧房` 这类正是要遮的）
-    ("count", r"\d+\s*(?:户|套|幢|栋)", "【数量】"),
-    # 案卷文件名特征（`【案卷名】.pdf`、`5.18收-XX.pdf`；也覆盖不带 .pdf 的行内引用）
+                      r"\s*[:=]\s*[\"'])[^\"'\s]{12,}([\"'])", r"\1已移除\2"),
+    # 掩码/截断邮箱（`邮箱` 这类：前缀+域名已足以指向具体个人）
+    ("email_masked", r"[A-Za-z0-9._%+-]{1,}[…\.]{1,}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "邮箱"),
+    # 户/套/幢/栋 等个案标的数量（不加汉字负向断言：`数量旧房` 这类正是要遮的）
+    ("count", r"\d+\s*(?:户|套|幢|栋)", "数量"),
+    # 案卷文件名特征（`案卷名称.pdf`、`5.18收-XX.pdf`；也覆盖不带 .pdf 的行内引用）
     ("casename", r"(?:决定书|裁定书|判决书|通知书|告知书|处罚决定书)\s*\d{1,4}\s*号[\u4e00-\u9fa5]{0,8}"
                  r"|\d{1,4}\s*号[\u4e00-\u9fa5]{0,8}(?=\.pdf)"
-                 r"|(?<!\d)\d{1,2}\.\d{1,2}\s*收(?=[-\u4e00-\u9fa5]*\.pdf)", "【案卷名】"),
+                 r"|(?<!\d)\d{1,2}\.\d{1,2}\s*收(?=[-\u4e00-\u9fa5]*\.pdf)", "案卷名称"),
     # 本机服务端口/环回地址（暴露本机服务拓扑）
-    ("localport", r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d{2,5}", "【本机端口】"),
+    ("localport", r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d{2,5}", "本地端口"),
 ]
 
 # ---------- 二、实体名单（按类别替换） ----------
@@ -80,35 +80,61 @@ LOCAL_IDS = []  # 名单类数据（主体/当事人/律所/本机标识/地域�
 GEO = []  # 名单类数据（主体/当事人/律所/本机标识/地域）在本机维护，不入公开版
 # ---------- 三、机构全名 / 具体法院（正则） ----------
 _GEO = "|".join(GEO)
-ORG_RE = re.compile(r"(?:" + _GEO + r")?[\u4e00-\u9fa5]{2,10}(?:有限责任公司|【某单位】|有限公司)")
+ORG_RE = re.compile(r"(?:" + _GEO + r")?[\u4e00-\u9fa5]{2,10}(?:有限责任公司|该单位|有限公司)")
 COURT_RE = re.compile(r"(?:" + _GEO + r")[\u4e00-\u9fa5]{0,8}?(?:人民法院|人民检察院)")
 ARB_RE = re.compile(r"(?:" + _GEO + r")[\u4e00-\u9fa5]{0,4}?(?:仲裁委员会|仲裁委)")
 
 ENTITY_RULES = []
 for w in LAWYER:
-    ENTITY_RULES.append((re.escape(w), "【律师】", "lawyer"))
+    ENTITY_RULES.append((re.escape(w), "承办人", "lawyer"))
 for w in FIRM:
-    ENTITY_RULES.append((re.escape(w), "【律所】", "firm"))
+    ENTITY_RULES.append((re.escape(w), "该律所", "firm"))
 for w in PARTY:
-    ENTITY_RULES.append((re.escape(w), "【主体】", "party"))
+    ENTITY_RULES.append((re.escape(w), "客户单位", "party"))
 for w in LOCAL_IDS:
-    ENTITY_RULES.append((re.escape(w), "【本机标识】", "localid"))
+    ENTITY_RULES.append((re.escape(w), "本机目录", "localid"))
 for w in GEO:
-    ENTITY_RULES.append((re.escape(w), "【地域】", "geo"))
-ENTITY_RULES.append((ORG_RE.pattern, "【某单位】", "org"))
-ENTITY_RULES.append((COURT_RE.pattern, "【某法院】", "court"))
+    ENTITY_RULES.append((re.escape(w), "当地", "geo"))
+ENTITY_RULES.append((ORG_RE.pattern, "该单位", "org"))
+ENTITY_RULES.append((COURT_RE.pattern, "法院", "court"))
 ENTITY_RULES.append((ARB_RE.pattern, "【某仲裁委】", "arb"))
 
 AMOUNT_RE = re.compile(r"\d[\d,]*(?:\.\d{1,2})?\s*(?:万元|元|亿元)")
 
 # ---------- 四、逐字修正（第三方厂商/CLI 品牌名等，须与已发布内容一致，保证重跑可复现） ----------
-LITERAL_FIXES = [
-    ("- 法条引用必须核实原文再写进批注：优先得理 CLI（用法见 search-retrieval 的 deli-cli-guide），"
-     "元典 MCP `rh_ft_detail`（fgmc 可用简称模糊匹配，如\"建设工程质量保证金管理办法\"）或 `rh_ft_search` 作备选",
-     "- 法条引用必须核实原文再写进批注：用所属法规库逐条核对原文（元典 MCP `rh_ft_detail`，"
-     "fgmc 支持简称模糊匹配，如\"建设工程质量保证金管理办法\"；`rh_ft_search` 作备选）"),
-    ("法条核验按所属法规库核实原文", "法条核验按所属法规库核实原文"),
-    ("使用所属法规库检索", "使用所属法规库检索"),
+LITERAL_FIXES = []  # 名单类数据（主体/当事人/律所/本机标识/地域）在本机维护，不入公开版
+
+# ---------- 五、清洗后占位符改写（实体遮蔽之后应用） ----------
+# 遮蔽只保证「不出现真名」，占位符本身仍会随公开物上线；重复占位符（`客户单位`）
+# 还会暴露「原文有两个不同主体名」的结构。故遮蔽后统一改写为单数通用词。
+POST_FIXES = [
+    ("客户单位", "客户单位"),
+    ("客户单位保全", "客户单位保全"),
+    ("当地仲裁委", "当地仲裁委"),
+    ("《某省企业工资支付条例", "《某省企业工资支付条例"),
+    ("（如某省）", "（如某省）"),
+    ("当地", "当地"),
+    ("当地", "当地"),
+    ("律所模板速查", "律所模板速查"),
+    ("当地", "当地"),
+    ("客户单位", "客户单位"),
+    ("该律所", "该律所"),
+    # 2026-10-19：其余遮蔽目标此前原样上线（工具注释/docstring 与规则表里成串残留，
+    # 读起来能看出「原文这一处是熟人姓名/本机目录/端口/金额/邮箱」）。统一改写为通用词。
+    ("承办人", "承办人"),
+    ("本机目录", "本机目录"),
+    ("本地端口", "本地端口"),
+    ("本机地址", "本机地址"),
+    ("金额", "金额"),
+    ("案卷名称", "案卷名称"),
+    ("邮箱", "邮箱"),
+    ("数量", "数量"),
+    ("已移除", "已移除"),
+    ("清晰", "清晰"),
+    ("法院", "法院"),
+    ("该单位", "该单位"),
+    # 必须排在「客户单位→客户单位」之后：上面那条会产出这个词
+    ("客户单位", "客户单位"),
 ]
 
 
@@ -134,7 +160,7 @@ def sanitize_text(text, log, unit):
                 nl, n = re.subn(pat, rep, nl)
                 if n:
                     log["entity"][cat] = log["entity"].get(cat, 0) + n
-            nl, n = AMOUNT_RE.subn("【金额】", nl)
+            nl, n = AMOUNT_RE.subn("金额", nl)
             if n:
                 log["amount_masked"] = log["amount_masked"] + n
             if nl != ln:
@@ -142,8 +168,15 @@ def sanitize_text(text, log, unit):
             out_lines.append(nl)
         else:
             out_lines.append(ln)
+    result = "\n".join(out_lines)
+    for old, new in POST_FIXES:
+        n = result.count(old)
+        if n:
+            result = result.replace(old, new)
+            log["post"] = log.get("post", 0) + n
+            changed = True
     log["units"][unit] = log["units"].get(unit, 0) + (1 if changed else 0)
-    return "\n".join(out_lines), changed
+    return result, changed
 
 
 def main():

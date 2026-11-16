@@ -126,7 +126,7 @@ def _digest(data: dict) -> list[str]:
     return lines
 
 
-def _main_locked() -> int:
+def main() -> int:
     argv = sys.argv[1:]
     daily = "--daily" in argv
     force = "--force" in argv
@@ -141,6 +141,7 @@ def _main_locked() -> int:
         api = _load_plugin()
         config = api._config()
         cooldown_hours = float(override if override is not None else (config.get("cooldown_hours") or 12.0))
+        observed_at = datetime.now(timezone.utc)
         data = api._cached_overview(force=True)
     except Exception as exc:
         print(f"额度看门狗运行失败：{type(exc).__name__}: {exc}")
@@ -151,11 +152,40 @@ def _main_locked() -> int:
         return 2
     alerts = data["alerts"]
 
+    if _parse(data.get("fetched_at")) is None or any(
+        not isinstance(alert, dict) or not isinstance(alert.get("id"), str)
+        for alert in alerts
+    ):
+        print("额度检查未完成：观测时间或告警标识无效")
+        return 2
+
+    for attempt in range(2):
+        try:
+            with file_lock(STATE_FILE.with_suffix(".lock"), timeout=15):
+                return _apply_observation(data, observed_at, daily, force, cooldown_hours, "--preview" in argv)
+        except TimeoutError:
+            if attempt == 0:
+                continue
+            print("额度检查未完成：共享状态锁等待超时，未覆盖去重记录")
+            return 3
+        except OSError as exc:
+            print(f"额度检查未完成：共享状态锁不可用（{type(exc).__name__}）")
+            return 3
+
+
+def _apply_observation(data, observed_at, daily, force, cooldown_hours, preview) -> int:
+    alerts = data["alerts"]
     now = datetime.now(timezone.utc)
     state, state_err = _read_state()
     if state_err:
         print(f"额度看门狗：状态文件读取失败（{state_err}），本轮不判定恢复、不覆盖状态")
         return 2
+    previous_observation = _parse(state.get("observed_at"))
+    if previous_observation is not None and observed_at <= previous_observation:
+        if daily:
+            print("\n".join(_digest(data)))
+        return 0
+
     seen = dict(state.get("seen") or {})
     current = {a["id"] for a in alerts}
 
@@ -170,8 +200,16 @@ def _main_locked() -> int:
         if last is None or (now - last).total_seconds() >= cooldown_hours * 3600:
             fresh.append(alert)
 
-    recovered = [{"id": aid, "provider": rec.get("provider"), "title": rec.get("title")}
-                 for aid, rec in seen.items() if aid not in current]
+    healthy_providers = {
+        str(entry["id"])
+        for entry in data.get("subscription", []) + data.get("balance", [])
+        if entry.get("id") and entry.get("status") == "ok"
+    }
+    recovered = [
+        {"id": aid, "provider": rec.get("provider"), "title": rec.get("title")}
+        for aid, rec in seen.items()
+        if aid not in current and aid.split(":", 1)[0] in healthy_providers
+    ]
 
     output: list[str] = []
     if daily:
@@ -197,8 +235,8 @@ def _main_locked() -> int:
     for record in recovered:
         seen.pop(record["id"], None)
 
-    save_err = None if '--preview' in argv else _write_state({"seen": seen, "last_run": now.isoformat(timespec="seconds"),
-                             "last_alert_count": len(alerts), "last_alert_ids": sorted(current)})
+    save_err = None if preview else _write_state({"seen": seen, "last_run": now.isoformat(timespec="seconds"),
+                             "observed_at": observed_at.isoformat(), "last_alert_count": len(alerts), "last_alert_ids": sorted(current)})
     if save_err:
         print(f"额度看门狗：状态保存失败（{save_err}）——去重记录未落盘，下轮可能重复提醒")
         return 3
@@ -206,16 +244,6 @@ def _main_locked() -> int:
     if output:
         print("\n".join(output))
     return 0
-
-
-def main() -> int:
-    # 日报和整点看门狗的读-判定-写必须处于同一互斥区，原子替换并非事务锁。
-    try:
-        with file_lock(STATE_FILE.with_suffix('.lock'), timeout=15):
-            return _main_locked()
-    except (OSError, TimeoutError) as exc:
-        print(f'额度检查未完成：共享状态正在使用或不可写（{type(exc).__name__}），未覆盖去重记录')
-        return 3
 
 
 if __name__ == "__main__":

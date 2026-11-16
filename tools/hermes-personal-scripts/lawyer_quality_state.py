@@ -22,6 +22,58 @@ DATA_DIR=Path(os.environ.get('LAWYER_QUALITY_DIR','[本地路径]'))
 ITEMS_FILE=DATA_DIR/'work-items.json'
 STATUSES={'pending','in_progress','waiting','conflict','completed','cancelled'}
 CLOSING_EVIDENCE={'delivery_message','user_confirmation','receipt'}
+ARCHIVE_FILE=DATA_DIR/'work-items-archive.json'
+ARCHIVE_DAYS=60        # 已完成超过这么多天移出主文件（近期保留，当"已办记忆"用）
+CANCEL_DAYS=30         # 取消的更快清掉，它不需要当记忆
+ACTIVE_FILE=DATA_DIR/'work-items-active.json'
+
+
+def write_active_view(data, *, keep_days=30):
+    """生成提要读取用的精简视图：只留未结 + 近 30 天已结，去掉 history/evidence。
+
+    2026-11-04：work-items.json 已 434 KB（96 条、history 196 条），提要 cron 每轮整份读入，
+    光输入就压掉大量上下文，正文质量随之下降。这里另写一份 work-items-active.json 给 cron 读，
+    完整状态仍留在 work-items.json 供核查与追溯。
+    """
+    cutoff=(datetime.now(TZ)-timedelta(days=keep_days)).isoformat()
+    out={}
+    for k,it in data['items'].items():
+        st=str(it.get('status'))
+        if st in ('completed','cancelled'):
+            ts=str(it.get('completed_at') or it.get('updated_at') or '')
+            if ts and ts<cutoff:continue
+        row={x:it.get(x) for x in ('id','title','status','next_step','updated_at','completed_at') if it.get(x) is not None}
+        out[k]=row
+    doc={'schema':'cron-work-items-active/v1','revision':data.get('revision'),
+         'items':out,'updated_at':stamp(),
+         'note':'提要读取用的精简视图：只含未结与近 30 天已结，不含 history/evidence；完整状态见 work-items.json'}
+    atomic_json(ACTIVE_FILE,doc)
+    return len(out)
+
+
+def archive_closed(data, *, days=ARCHIVE_DAYS, cancel_days=CANCEL_DAYS):
+    """把已结超过 N 天的条目移出主文件，主文件只留近期与未结。
+
+    2026-11-04：用户要求"做完的不要再显示"。已结条目不能立刻删——它是提要判断
+    "这件事办过了、别再提"的依据；到期后移入 work-items-archive.json，日后追溯仍可查。
+    """
+    cut=(datetime.now(TZ)-timedelta(days=days)).isoformat()
+    cut_c=(datetime.now(TZ)-timedelta(days=cancel_days)).isoformat()
+    moved={}
+    for k in list(data['items']):
+        it=data['items'][k]
+        st=str(it.get('status'))
+        if st not in ('completed','cancelled'):continue
+        ts=str(it.get('completed_at') or it.get('updated_at') or '')
+        if not ts:continue
+        if ts<(cut_c if st=='cancelled' else cut):moved[k]=data['items'].pop(k)
+    if moved:
+        arc=read_object(ARCHIVE_FILE,missing={'schema':'cron-work-items-archive/v1','revision':0,'items':{}})
+        arc['items'].update(moved)
+        arc['revision']=int(arc.get('revision',0))+1
+        arc['updated_at']=stamp()
+        atomic_json(ARCHIVE_FILE,arc)
+    return len(moved)
 
 
 def stamp():return datetime.now(TZ).isoformat(timespec='seconds')
@@ -150,6 +202,8 @@ def merge_items(path, updates):
             if previous:history.append({k:v for k,v in previous.items() if k!='history'})
             data['items'][item['id']]={**previous,**item,'history':history,'updated_at':stamp()}
         data['revision']=int(data.get('revision',0))+1;data['updated_at']=stamp()
+        archive_closed(data)      # 已结超期移入 work-items-archive.json
+        write_active_view(data)   # 同步更新提要读取用的精简视图
         atomic_json(path,data)
     return data
 
@@ -158,6 +212,7 @@ def merge_items(path, updates):
 # 新增 profile 只在这里登记，不改校验逻辑（2026-10-30 参数化）。
 # roles 对应 gate.json 的 artifacts[].role，hashes 对应 artifact_hashes 的键。
 PROFILE_ARTIFACTS = {
+    "contract_review": {"roles": ("path",), "hashes": ("document",)},
     "contract":   {"roles": ("path", "expected", "ledger"),   "hashes": ("document", "clean", "ledger")},
     "litigation": {"roles": ("path", "expected"),             "hashes": ("document", "clean")},
     "opinion":    {"roles": ("path",),                        "hashes": ("document",)},
@@ -178,6 +233,65 @@ PROFILE_REQUIRED = {
     "research":   ["file_integrity", "placeholder_scan", "citation_slot", "source_list"],
 }
 
+# 镜像旧表仅用于历史读回；新登记不借兼容分支跳过材料检查。
+LEGACY_PROFILE_REQUIRED = {k: list(v) for k, v in PROFILE_REQUIRED.items()}
+for _profile in PROFILE_REQUIRED:
+    PROFILE_REQUIRED[_profile] = PROFILE_REQUIRED[_profile] + ['material_read']
+PROFILE_REQUIRED['contract_review'] = ['file_integrity', 'placeholder_scan', 'material_read',
+                                       'source_binding', 'clause_trace', 'stance_consistency']
+
+
+def validate_gate_material(gate, folder):
+    """消费门禁绑定的材料证据；来源文件只做输入绑定，不加入外发产物。"""
+    folder = Path(folder).resolve()
+    binding = gate.get('material_binding')
+    if not isinstance(binding, dict):
+        raise ValueError('缺阅读凭据绑定，须按当前入口重跑门禁')
+    def anchor(value):
+        if not value:
+            raise ValueError('材料绑定缺必要路径')
+        p = Path(value)
+        return (p if p.is_absolute() else folder/p).resolve()
+    ep = anchor(binding.get('evidence_path'))
+    if not ep.is_relative_to(folder):
+        raise ValueError('阅读凭据须放在本案目录，来源材料可位于独立材料根')
+    verified = validate_material_evidence(ep, scope_dir=anchor(binding.get('scope_root')),
+                                         table_path=anchor(binding.get('table_path')))
+    for key in ('evidence_sha256', 'table_sha256', 'material_snapshot_sha256'):
+        if binding.get(key) != verified.get(key):
+            raise ValueError('材料凭据在门禁后变化：' + key)
+    source = gate.get('source')
+    if gate.get('profile') in ('contract', 'contract_review') and not source:
+        raise ValueError('合同任务缺原件来源绑定')
+    if source:
+        sp = anchor(source)
+        root = Path(verified['scope_root'])
+        if not sp.is_relative_to(root):
+            raise ValueError('原件来源不在阅读凭据材料根内')
+        wanted = verified['material_hashes'].get(sp.relative_to(root).as_posix())
+        actual = hashlib.sha256(sp.read_bytes()).hexdigest()
+        if not wanted or actual != wanted or (gate.get('artifact_hashes') or {}).get('source') != actual:
+            raise ValueError('原件来源与门禁/阅读凭据的版本不一致')
+        if gate.get('profile') == 'contract_review' and sp == anchor(gate.get('path')):
+            raise ValueError('纯审查的意见文件不能与来源原件是同一路径')
+    return verified
+
+
+def validate_receipt_for_action(folder, receipt):
+    """再次对外动作必须重验，历史完成记录不等于当前可再次发送。"""
+    if receipt.get('state') not in ('qa_passed', 'delivered'):
+        raise ValueError('回执未进入可发送状态')
+    bound = receipt.get('version_evidence') or {}
+    if not bound.get('gate_path'):
+        raise ValueError('回执缺门禁位置')
+    current = validate_gate(bound['gate_path'], folder, register=True)
+    if current['gate_sha256'] != bound.get('gate_sha256'):
+        raise ValueError('门禁在登记后被替换，须重新登记与复核')
+    old = {a['role']: a['sha256'] for a in bound.get('artifacts', [])}
+    if old != {a['role']: a['sha256'] for a in current['artifacts']}:
+        raise ValueError('回执产物版本与当前门禁不符')
+    return current
+
 
 def profile_spec(profile):
     """取 profile 的产物规格；未登记即拒绝（不能凭未知 profile 正式登记）。"""
@@ -187,7 +301,7 @@ def profile_spec(profile):
     return spec
 
 
-def validate_gate(gate_path, folder, register=False):
+def validate_gate(gate_path, folder, register=False, *, require_material=True):
     """Bind the recorded engineering check to the current artifact bytes.
 
     三件套（主稿/净版/台账）都要与门禁记录的摘要逐一比对；只在主稿上比、
@@ -217,12 +331,16 @@ def validate_gate(gate_path, folder, register=False):
     recorded=gate.get('artifact_hashes') or {}
     if not isinstance(recorded,dict):raise ValueError('artifact_hashes 必须是对象')
     if register:
+        if require_material and gate.get('schema') != 'lawyer-gate/v2':
+            raise ValueError('新登记和再次对外动作必须使用 lawyer-gate/v2，旧格式仅供历史读回')
         if release is not True:
             raise ValueError('正式登记要求 release_ready is True（实得 %r）' % (release,))
         if profile not in PROFILE_ARTIFACTS:
             raise ValueError('正式登记要求已登记的 profile（实得 %r；可登记：%s）' % (profile,','.join(sorted(PROFILE_ARTIFACTS))))
         required=gate.get('required_checks') or []
-        expected=PROFILE_REQUIRED.get(profile)
+        expected=(PROFILE_REQUIRED if gate.get('schema') == 'lawyer-gate/v2' else LEGACY_PROFILE_REQUIRED).get(profile)
+        if expected is None:
+            raise ValueError('该 profile 必须使用当前正式门禁 schema：' + str(profile))
         if expected is not None and list(required)!=list(expected):
             raise ValueError('门禁自报的检查集与固定表不符（profile=%s）：自报 %s，应为 %s'
                              % (profile,','.join(map(str,required)) or '(空)',','.join(expected)))
@@ -243,6 +361,17 @@ def validate_gate(gate_path, folder, register=False):
     if gate.get('specialist_missing'):
         raise ValueError('专项门禁缺必需检查：%s' % ','.join(map(str, gate['specialist_missing'])))
     if any(c.get('status')=='fail' for c in gate.get('checks',[]) if isinstance(c,dict)):raise ValueError('Gate contains failed checks')
+    qa_path = gate.get('qa_path')
+    if profile == 'contract_review' and (not qa_path or not gate.get('qa_sha256')):
+        raise ValueError('纯审查门禁缺实质复核记录绑定')
+    if qa_path:
+        qp = Path(qa_path)
+        qp = (qp if qp.is_absolute() else folder/qp).resolve()
+        if not qp.is_relative_to(folder) or not qp.is_file() or hashlib.sha256(qp.read_bytes()).hexdigest() != gate.get('qa_sha256'):
+            raise ValueError('实质复核记录在门禁后变化或不在本案目录')
+    material = None
+    if gate.get('schema') == 'lawyer-gate/v2' or gate.get('material_binding') or (register and require_material):
+        material = validate_gate_material(gate, folder)
     artifacts=[]
     for key in spec['roles']:
         if not gate.get(key):
@@ -264,8 +393,12 @@ def validate_gate(gate_path, folder, register=False):
          and all(a['hash_matches_gate'] for a in artifacts)
     return {'gate_path':str(gate_path),'gate_sha256':hashlib.sha256(raw).hexdigest(),
             'profile':profile,'required_roles':list(spec['roles']),
+            'source_sha256':recorded.get('source'),
+            'qa_path':str(qp) if qa_path else None, 'qa_sha256':gate.get('qa_sha256'),
             'artifacts':artifacts,'release_ready':release,
             'gate_has_release_field':'release_ready' in gate,
+            'material_binding':material, 'material_binding_verified':material is not None,
+            'current_release_ready':bool(full and material),
             'full_binding_verified':bool(full)}
 
 
@@ -317,7 +450,9 @@ def inspect_receipt(folder):
                 result['version_state']='gate_missing'
             else:
                 try:
-                    v=validate_gate(Path(gp),folder,register=True)
+                    # 历史成果继续按原文检规则读回，避免邮件巡检全量重开旧件。
+                    # 新门禁即使走此分支仍强制重验材料；新登记/再次发送不走兼容放行。
+                    v=validate_gate(Path(gp),folder,register=True,require_material=False)
                 except Exception:
                     result['version_state']='gate_invalid'
                 else:
@@ -327,6 +462,8 @@ def inspect_receipt(folder):
                         result['version_state']='artifact_mismatch'
                     else:
                         result['version_state']='current_version_matched'
+                        result['material_state']='verified' if v.get('material_binding_verified') else 'historical_unbound'
+                        result['current_release_ready']=v.get('current_release_ready',False)
         else:
             result['version_state']='historical_unbound_gate'
     return result

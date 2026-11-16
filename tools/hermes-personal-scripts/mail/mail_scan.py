@@ -53,6 +53,8 @@ CN_TZ = timezone(timedelta(hours=8))
 JOB_ID = "34c9b0072750"
 HERMES_HOME = BASE.parent.parent          # <HERMES_HOME>/scripts/mail -> <HERMES_HOME>
 sys.path.insert(0, str(HERMES_HOME / "scripts"))
+from lawyer_quality_state import file_lock
+
 CRON_DB = HERMES_HOME / "cron" / "executions.db"
 
 FAILURE_LOOKBACK_HOURS = 30               # 上次失败警示的回看窗口
@@ -123,10 +125,12 @@ def safe_name(name: str, fallback: str = "attachment") -> str:
     return name.strip(". ")[:120] or fallback
 
 
-def save_parts(parts, base_dir: Path, subject: str, uid: int) -> list:
+def save_parts(parts, base_dir: Path, subject: str, uid: int, generation: int | None = None) -> list:
     """附件写到 base_dir/<日期>_<主题简称>/，返回已保存的绝对路径列表"""
     day = datetime.now(CN_TZ).strftime("%Y%m%d")
     folder = Path(base_dir) / f"{day}_{safe_name(subject, '无主题')[:40]}"
+    if generation is not None:
+        folder = folder.with_name(f"{folder.name}_v{generation}_uid{uid}")
     folder.mkdir(parents=True, exist_ok=True)
     saved = []
     for fname, payload in parts:
@@ -208,6 +212,14 @@ def last_failure() -> "dict | None":
 
 def scan(folder: str, since_hours: int, use_state: bool, limit: int,
          save_attachments: bool = False, attachments_dir: str = "", only_uids=None):
+    if not use_state:
+        return _scan(folder, since_hours, use_state, limit, save_attachments, attachments_dir, only_uids)
+    with file_lock(STATE_PATH.with_suffix(".json.lock")):
+        return _scan(folder, since_hours, use_state, limit, save_attachments, attachments_dir, only_uids)
+
+
+def _scan(folder: str, since_hours: int, use_state: bool, limit: int,
+         save_attachments: bool = False, attachments_dir: str = "", only_uids=None):
     conn = connect()
     try:
         typ, _ = conn.select(folder, readonly=True)
@@ -216,6 +228,24 @@ def scan(folder: str, since_hours: int, use_state: bool, limit: int,
 
         state = load_state() if use_state else {}
         entry = state.setdefault(folder, {}) if use_state else {}
+        previous_generation = entry.get("uidvalidity")
+        generation_changed = False
+        if use_state:
+            _, validity = conn.response("UIDVALIDITY")
+            value = validity[0] if validity and len(validity) == 1 else None
+            if not isinstance(value, bytes) or not value.isdigit() or not 0 < int(value) < 2**32:
+                raise RuntimeError(f"无法核验 {folder} 的 UIDVALIDITY，保留巡检位点")
+            generation = int(value)
+            generation_changed = previous_generation is not None and previous_generation != generation
+            if generation_changed:
+                if only_uids:
+                    raise RuntimeError("邮箱 UID 版本已变化，先运行正常巡检，旧 UID 不能补取")
+                history = entry.get("uidvalidity_history", [])
+                old_state = {k: v for k, v in entry.items() if k != "uidvalidity_history"}
+                entry = state[folder] = {"uidvalidity_history": [*history, old_state]}
+            entry["uidvalidity"] = generation
+        else:
+            generation = None
         last_uid = int(entry.get("last_uid", 0)) if use_state else 0
         if use_state and "last_delivered_uid" not in entry:
             # 升级迁移：以当前位点为送达基线，避免把历史邮件整体重报
@@ -249,6 +279,8 @@ def scan(folder: str, since_hours: int, use_state: bool, limit: int,
                 "(RFC822.SIZE FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])",
             )
             if typ != "OK" or not raw or not isinstance(raw[0], tuple):
+                if use_state:
+                    raise RuntimeError(f"UID {uid} 读取失败，保留巡检位点")
                 continue
             meta = raw[0][1]
             size = 0
@@ -273,7 +305,8 @@ def scan(folder: str, since_hours: int, use_state: bool, limit: int,
                     snippet, att_parts = body_snippet(msg)
                     attachments = [n for n, _ in att_parts]
                     if save_attachments and att_parts and attachments_dir:
-                        saved_files = save_parts(att_parts, Path(attachments_dir), subject or f"uid{uid}", uid)
+                        saved_files = save_parts(att_parts, Path(attachments_dir), subject or f"uid{uid}", uid,
+                                                 generation if entry.get("uidvalidity_history") else None)
             date_raw = hdr.get("Date")
             try:
                 dt = parsedate_to_datetime(str(date_raw)).astimezone(CN_TZ)
@@ -330,7 +363,11 @@ def scan(folder: str, since_hours: int, use_state: bool, limit: int,
                 "last_failure": (last_failure() if use_state else None),
                 "scanned_at": datetime.now(CN_TZ).isoformat(timespec="seconds"),
                 "since_uid": last_uid, "delivered_uid": delivered_uid,
-                "truncated": bool(skipped_uids)}
+                "truncated": bool(skipped_uids),
+                "uidvalidity": generation, "uidvalidity_changed": generation_changed,
+                "recovery_since_hours": since_hours if generation_changed else None,
+                "archived_pending": sum(len(v.get("pending", [])) for v in entry.get("uidvalidity_history", [])),
+                "archived_deferred": sum(len(v.get("deferred", [])) for v in entry.get("uidvalidity_history", []))}
     finally:
         try:
             conn.logout()
@@ -440,6 +477,13 @@ def render_md(result: dict) -> str:
     prev = result.get("prev_pending") or []
     lines = [f"# 邮件巡检 {result['scanned_at']}（{result['folder']}）", ""]
     warned = False
+    if result.get("uidvalidity_changed"):
+        lines.append(f"⚠️ 邮箱 UID 版本变化，已按最近 {result['recovery_since_hours']} 小时重新扫描。")
+        warned = True
+    if result.get("archived_pending") or result.get("archived_deferred"):
+        lines.append(f"⚠️ 旧版本保留待送达 {result['archived_pending']} 封、未展开 {result['archived_deferred']} 封，"
+                     "请对照旧记录人工核查，勿用旧 UID 查询当前邮箱。")
+        warned = True
     lf = result.get("last_failure")
     if lf:
         lines.append(
@@ -530,42 +574,49 @@ def main():
                 "pending": len(e.get("pending", []) or []),
                 "deferred": len(e.get("deferred", []) or []),
                 "last_run": e.get("last_run"),
+                "uidvalidity": e.get("uidvalidity"),
+                "archived_pending": sum(len(v.get("pending", [])) for v in e.get("uidvalidity_history", [])),
+                "archived_deferred": sum(len(v.get("deferred", [])) for v in e.get("uidvalidity_history", [])),
                 "last_delivered_at": e.get("last_delivered_at"),
             }
         print(json.dumps({"state": show, "last_failure": last_failure()}, ensure_ascii=False, indent=1))
         return
 
     if args.commit_delivered:
-        st = load_state()
-        e = st.setdefault(args.folder, {})
-        if "last_delivered_uid" not in e:
+        with file_lock(STATE_PATH.with_suffix(".json.lock")):
+            st = load_state()
+            e = st.setdefault(args.folder, {})
+            if "last_delivered_uid" not in e:
+                e["last_delivered_uid"] = int(e.get("last_uid", 0))
+            if args.commit_mode == "per-item":
+                res = commit_per_item(e)
+                save_state(st)
+                print("OK 逐封登记：已登记 %d 封（%s），留在待送达 %d 封（%s），送达位点=%s"
+                      % (len(res["registered"]),
+                         ", ".join("UID %s:%s" % (r["uid"], r["state"]) for r in res["registered"]) or "-",
+                         len(res["remaining"]),
+                         ", ".join("UID %s:%s" % (r["uid"], r["state"]) for r in res["remaining"]) or "-",
+                         res["delivered_uid"]))
+                return
+            if e.get("uidvalidity_history"):
+                raise SystemExit("UID 版本曾变化，须用 --commit-mode per-item 按当前邮件逐封登记")
             e["last_delivered_uid"] = int(e.get("last_uid", 0))
-        if args.commit_mode == "per-item":
-            res = commit_per_item(e)
+            cleared = len(e.get("pending", []) or [])
+            e["pending"] = []
+            e["last_delivered_at"] = datetime.now(CN_TZ).isoformat(timespec="seconds")
             save_state(st)
-            print("OK 逐封登记：已登记 %d 封（%s），留在待送达 %d 封（%s），送达位点=%s"
-                  % (len(res["registered"]),
-                     ", ".join("UID %s:%s" % (r["uid"], r["state"]) for r in res["registered"]) or "-",
-                     len(res["remaining"]),
-                     ", ".join("UID %s:%s" % (r["uid"], r["state"]) for r in res["remaining"]) or "-",
-                     res["delivered_uid"]))
+            print("OK 已登记送达：%s 送达位点=%s，清空待送达 %d 封" % (args.folder, e["last_delivered_uid"], cleared))
             return
-        e["last_delivered_uid"] = int(e.get("last_uid", 0))
-        cleared = len(e.get("pending", []) or [])
-        e["pending"] = []
-        e["last_delivered_at"] = datetime.now(CN_TZ).isoformat(timespec="seconds")
-        save_state(st)
-        print("OK 已登记送达：%s 送达位点=%s，清空待送达 %d 封" % (args.folder, e["last_delivered_uid"], cleared))
-        return
 
     if args.clear_deferred:
-        st = load_state()
-        e = st.setdefault(args.folder, {})
-        n = len(e.get("deferred", []) or [])
-        e["deferred"] = []
-        save_state(st)
-        print("OK 已清除 %d 条超限未展开记录（%s）" % (n, args.folder))
-        return
+        with file_lock(STATE_PATH.with_suffix(".json.lock")):
+            st = load_state()
+            e = st.setdefault(args.folder, {})
+            n = len(e.get("deferred", []) or [])
+            e["deferred"] = []
+            save_state(st)
+            print("OK 已清除 %d 条超限未展开记录（%s）" % (n, args.folder))
+            return
 
     # 显式给出 --since-hours 时按时间窗口扫描；否则用状态位点（首次=最近24小时）
     use_state = ("--since-hours" not in sys.argv) and not args.reset

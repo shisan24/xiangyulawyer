@@ -84,9 +84,25 @@ def main():
     ap.add_argument('--brief-dir',default=BRIEF_DIR)
     ap.add_argument('--ops',default=OPS)
     ap.add_argument('--record-completion',action='store_true',help='核对简报六节、候选日期、索引数量后写本地完成证明；不是法律内容验收')
+    ap.add_argument('--resume',action='store_true',help='只读核接续产物，不生成或推送')
+    ap.add_argument('--column',choices=['daily','skill'],default='daily')
+    ap.add_argument('--resume-draft')
+    ap.add_argument('--resume-draft-dir')
+    ap.add_argument('--title')
+    ap.add_argument('--digest')
+    ap.add_argument('--qa-a')
+    ap.add_argument('--qa-b')
     a=ap.parse_args()
     try:
         datetime.date.fromisoformat(a.date)
+        if a.resume:
+            if a.record_completion:raise ValueError('只读接续不能同时写上游完成记录')
+            from article_resume import inspect_resume
+            result=inspect_resume(a.date,a.ops,column=a.column,draft=a.resume_draft,
+                                  draft_dir=a.resume_draft_dir,title=a.title,digest=a.digest,
+                                  qa_a=a.qa_a,qa_b=a.qa_b)
+            result['upstream_completion_verified']=completion_valid(a.date,a.brief_dir)
+            print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if a.record_completion: record_completion(a.date,a.brief_dir)
         print(build_materials(a.date,a.brief_dir,a.ops))
         return 0

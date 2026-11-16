@@ -9,8 +9,8 @@
 状态机（v2.1，与旧字段并存，不改变调用方语义）：
     partial            -> blocked（blocked_reason=resume）
     declined           -> declined
-    completed + gate   -> checks_passed
-    ... + --qa         -> qa_passed（qa 文件须含三件套哈希前缀，证明它看过同版）
+    completed + gate   -> checks_passed（仅非复杂档；复杂档须有效 --qa）
+    ... + --qa         -> qa_passed（绑定同版，明确通过，并具独立执行证据）
     ... + --delivered-evidence -> delivered（须先 qa_passed）
 旧字段 status/stage 原样保留，cron 侧无需改动。
 """
@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lawyer_quality_state import atomic_json, file_lock, validate_gate
+from qa_receipt_policy import build_qa_template, independence_problems, resolve_review_tier
 
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -107,7 +108,16 @@ def qa_binds_artifacts(qa_path, bound):
     if not qa_path or not Path(qa_path).exists():
         return False, "qa 文件不存在"
     text = Path(qa_path).read_text(encoding="utf-8", errors="replace")
+    if bound.get('profile') == 'contract_review':
+        if Path(qa_path).resolve() != Path(bound.get('qa_path') or '').resolve() or sha256_file(qa_path) != bound.get('qa_sha256'):
+            return False, '纯审查复核不是本次门禁实际核验的同版记录'
     missing = [a["role"] for a in bound["artifacts"] if a["sha256"][:12] not in text]
+    if bound.get('material_binding_verified'):
+        mb = bound.get('material_binding') or {}
+        if not mb.get('material_snapshot_sha256') or mb['material_snapshot_sha256'][:12] not in text:
+            missing.append('materials')
+        if bound.get('source_sha256') and bound['source_sha256'][:12] not in text:
+            missing.append('source')
     if missing:
         return False, "qa 文件未包含以下哈希：%s" % ",".join(missing)
     bad = qa_negative_line(text)
@@ -122,7 +132,7 @@ def qa_evidence_check(qa_path):
     """对外交付前的三项最低证据（2026-10-30 加）。
 
     qa_binds_artifacts 只证「核的是同一版」；这三项证「谁核的、有没有独立执行、致命项关了没有」。
-    只在 delivered 之前启用，不阻断 qa_passed——历史 qa 没有这些字段，不能一刀切。
+    新登记 qa_passed 即启用；历史回执不批量重写。
     """
     if not qa_path or not Path(qa_path).exists():
         return False, ["qa 文件不存在"]
@@ -136,6 +146,7 @@ def qa_evidence_check(qa_path):
         missing.append("独立执行记录（会话 ID 或调用凭据，不能留空）")
     if re.search(r"🔴[^\n]*仍存在", text):
         missing.append("仍有 🔴 致命项未关闭")
+    missing.extend(independence_problems(text))
     return (not missing), missing
 
 
@@ -143,7 +154,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("folder", help="邮件附件目录")
     ap.add_argument("--status", default="completed", choices=["completed", "declined", "partial"])
-    ap.add_argument("--note", required=True, help="本机交付摘要或未完步骤；不能代表对外发送")
+    ap.add_argument("--note", default="", help="本机交付摘要或未完步骤；登记时必填；不能代表对外发送")
+    ap.add_argument("--qa-template", type=Path, help="仅生成待填写的复核骨架，不登记、不覆盖；可先于门禁生成")
+    ap.add_argument("--tier", choices=['light', 'standard', 'complex'], help="办理档位；正式合同未分档默认 complex")
+    ap.add_argument("--tier-reason", default="", help="显式轻档/普通档的范围理由；不能降低已记复杂档")
     ap.add_argument("--gate", type=Path, help="completed必须指定当前门禁JSON")
     ap.add_argument("--resume", default="", help="partial的下一步与断点")
     ap.add_argument("--qa", type=Path, help="复核记录；提供且哈希对得上才升到 qa_passed")
@@ -163,6 +177,26 @@ def main(argv=None):
     a.delivered_evidence = _anchor(a.delivered_evidence)
     try:
         if not folder.is_dir():raise ValueError(f"目录不存在：{folder}")
+        if a.qa_template:
+            if a.qa or a.delivered_evidence or a.status != 'completed' or a.resume or a.decision_basis:
+                raise ValueError('--qa-template 仅生成骨架，不可与登记/发送参数混用')
+            target = Path(_anchor(a.qa_template)).resolve()
+            if not target.is_relative_to(folder) or target.suffix.lower() != '.md':
+                raise ValueError('复核骨架须为本案目录内的 .md 文件')
+            if target.exists():
+                raise ValueError('复核骨架目标已存在，不覆盖：' + str(target))
+            text = build_qa_template(folder, a.gate)
+            if a.preview:
+                print(text)
+                return 0
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('x', encoding='utf-8', newline='\n') as f:
+                f.write(text)
+            print('OK 仅生成待复核骨架，未派发、未登记：' + str(target))
+            return 0
+        if not a.note.strip():raise ValueError('登记必须提供非空 --note')
+        if a.status != 'completed' and (a.qa or a.delivered_evidence):
+            raise ValueError('partial/declined 不接受复核升级或发送凭据')
         if a.status=="completed" and not a.gate:raise ValueError("completed必须提供--gate；不得仅凭生成文件记完成")
         if a.status=="partial" and not a.resume:raise ValueError("partial必须提供--resume，保留可接续断点")
         if a.status=="declined":
@@ -181,6 +215,9 @@ def main(argv=None):
                 raise ValueError("完成回执绑定的产物与 profile=%s 要求不符（应含 %s，实得 %s）"
                                  % (bound.get('profile'),','.join(sorted(want)),','.join(sorted(got))))
 
+        review_tier = resolve_review_tier(folder, bound, a.tier, a.tier_reason) if bound else None
+        if review_tier == 'complex' and not a.qa:
+            raise ValueError('复杂件缺独立复核 --qa，拒绝登记 completed；保留原回执，可用 partial 写断点')
         # 状态机
         if a.status == "partial":
             state, blocked_reason = "blocked", a.resume
@@ -192,6 +229,9 @@ def main(argv=None):
                 ok, why = qa_binds_artifacts(a.qa, bound)
                 if not ok:
                     raise ValueError("qa 记录未绑定同版产物：%s" % why)
+                ok_evidence, missing_evidence = qa_evidence_check(a.qa)
+                if not ok_evidence:
+                    raise ValueError('独立复核证据不全：' + '；'.join(missing_evidence))
                 state = "qa_passed"
             if a.delivered_evidence:
                 if state != "qa_passed":
@@ -215,6 +255,11 @@ def main(argv=None):
              "version_evidence":bound,"stage":"local_delivered" if bound else "in_progress",
              "external_delivery_verified": state == "delivered",
              "state": state, "blocked_reason": blocked_reason}
+        if review_tier:
+            rec['review_tier'] = review_tier
+            rec['review_tier_reason'] = a.tier_reason.strip() or '依门禁/台账/既有回执或正式合同默认档位'
+        elif a.tier:
+            rec['review_tier'] = a.tier
         if a.qa:
             # 记下复核记录位置，供发送端与回读端直接取用（2026-10-30：此前回执不存 qa 路径，发送端无从校验）
             rec["qa_path"] = a.qa
@@ -242,19 +287,48 @@ def main(argv=None):
         # 与 send_checked 共用同一把锁（同一路径、同为 OS 级）：两把不同的锁等于没有互斥
         # Codex 第二轮探针 24/27 的根因就是此处用 .handled.lock、发送端用 _处理回执.json.lock
         with file_lock(folder/"_处理回执.json.lock"):
+            if bound:
+                fresh = validate_gate(a.gate, folder, register=True)
+                if fresh != bound:
+                    raise ValueError('登记临界区发现门禁/材料/产物变化，保留旧回执')
+                if resolve_review_tier(folder, fresh, a.tier, a.tier_reason) != review_tier:
+                    raise ValueError('登记临界区办理档位变化，保留旧回执')
+                if a.qa:
+                    ok, why = qa_binds_artifacts(a.qa, fresh)
+                    if not ok:
+                        raise ValueError('登记临界区复核失效：' + why)
+                    if sha256_file(a.qa) != rec['qa_evidence']['sha256']:
+                        raise ValueError('复核记录在等待登记锁时变化，保留旧回执')
+                    ok, missing = qa_evidence_check(a.qa)
+                    if not ok:
+                        raise ValueError('登记临界区独立复核证据不全：' + '；'.join(missing))
+                if a.delivered_evidence:
+                    ok, missing = qa_evidence_check(a.qa)
+                    if not ok:
+                        raise ValueError('登记临界区独立复核证据不全：' + '；'.join(missing))
+                    if sha256_file(a.delivered_evidence) != rec['delivery_evidence']['sha256']:
+                        raise ValueError('发送凭据在等待登记锁时变化，拒绝升级 delivered')
             if p.exists():
                 old=p.read_bytes()
                 history=folder/"_回执历史";history.mkdir(exist_ok=True)
                 from time import time_ns
                 (history/f"处理回执-{time_ns()}.json").write_bytes(old)
+                prev = {}
                 try:
-                    prev = json.loads(old.decode("utf-8"))
+                    prev = json.loads(old.decode("utf-8-sig"))
                     hist = list(prev.get("state_history") or [])
+                    if prev.get('review_tier') == 'complex':
+                        rec['review_tier'] = 'complex'
+                        rec['review_tier_reason'] = prev.get('review_tier_reason') or '保留既有复杂档，不以中断或不办理降级'
                 except Exception:
                     hist = []
                 hist.append({"state": prev.get("state") or prev.get("status") or "unknown",
                              "at": prev.get("handled_at", ""), "note": prev.get("note", "")[:120]})
                 rec["state_history"] = hist[-20:]
+                # 用锁内最新记录保留外发历史，不能采用锁外陈旧副本。
+                for key in ('deliveries', 'delivered_at', 'delivered_by'):
+                    if prev.get(key):
+                        rec[key] = prev[key]
             atomic_json(p,rec)
         print(f"OK 本机处理回执已写，未对外发送：{p}（state={rec['state']}）");return 0
     except (OSError,ValueError,TypeError) as exc:

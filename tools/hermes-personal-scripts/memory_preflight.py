@@ -141,6 +141,9 @@ WORK_FAILED_FLOOR = 50
 # 只看容量会让新条目永不进分流（用户明确"不能总等我手动"）。基准＝上次评估回执里的
 # metrics.memory_md.chars_raw（瘦身任务写回执时必须带），净增长达门槛才唤醒，避免小抖动。
 MEMORY_GROWTH_MIN = 200
+# USER.md 的净增闸门（v2.6，2026-11-11）：与 MEMORY 对齐。原写法用「与上轮字符数完全相等」判漂移，
+# 任何 1 字符追加或一次瘦身减量都会唤醒一轮，实测 11-11 09:20 就是待批落盘 +120 字符触发。
+USER_GROWTH_MIN = 200
 
 
 def failed_work_count():
@@ -404,13 +407,17 @@ def main() -> int:
             # v2.5（2026-10-29）：USER.md 长期贴在软阈上但不再增长时只记录，不重复计入 problems。
             # 实测：USER 金额/金额（超软阈 47 字符）自 10-28 起每小时命中，每日 4 次唤醒预算被它独吞，
             # 而 MEMORY 自 金额 涨到 金额 这段真正需要分流的时间窗内已无预算可用（cron 只回 hold_budget）。
-            # 95% 硬阈仍无条件报警；有新增时照旧报警。
+            # v2.6（2026-11-11）：判据由「与上轮字符数完全相等」改为「净增 < USER_GROWTH_MIN」。
+            # 原写法下任何 1 字符追加（含待批队列落盘的 120 字符）都会唤醒一轮；瘦身把文件改小同样命中
+            # （金额 ≠ 上轮 金额），等于每做一次治理都自带一次额外唤醒——2026-11-11 09:20 那轮即属此类。
+            # 与 MEMORY_GROWTH_MIN 对齐；95% 硬阈仍无条件报警，真增长（≥200）照旧报警。
+            _prev_user = _as_int(((state.get("info") or {}).get("USER.md") or {}).get("chars_raw"), -1)
             _user_drift = (
                 name == "USER.md"
                 and not state_broken
                 and len(text_norm) < int(limit * 0.95)
-                and _as_int(((state.get("info") or {}).get("USER.md") or {}).get("chars_raw"), -1)
-                == len(text_crlf)
+                and _prev_user >= 0
+                and len(text_crlf) - _prev_user < USER_GROWTH_MIN
             )
             if not _user_drift:
                 capacity_problems.append(f"{name} {len(text_norm)}/{limit} 超过检查阈值 {thr}")

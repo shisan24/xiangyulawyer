@@ -30,7 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 try:
-    from lawyer_quality_state import file_lock
+    from lawyer_quality_state import file_lock, validate_receipt_for_action
 except ImportError:
     from receipt_lock import ReceiptLock as file_lock  # 兜底：不应发生
 sys.path.insert(0, str(HERE.parent))
@@ -124,6 +124,30 @@ def main(argv=None):
     if not ok:
         return fail(1, "复核证据不全：%s" % "；".join(miss))
 
+    def _action_check(current):
+        fresh = validate_receipt_for_action(folder, current)
+        qp = current.get('qa_path') or current.get('qa')
+        if not qp:
+            raise ValueError('再次发送缺复核路径')
+        qp = Path(qp)
+        if not qp.is_absolute():
+            qp = folder/qp
+        good, why = mh.qa_binds_artifacts(qp, fresh)
+        if not good:
+            raise ValueError('复核不覆盖当前材料/成果版本：' + why)
+        good, why = mh.qa_evidence_check(qp)
+        if not good:
+            raise ValueError('独立复核证据不全：' + '；'.join(why))
+        recorded = current.get('qa_evidence') or {}
+        if recorded.get('sha256') != hashlib.sha256(qp.read_bytes()).hexdigest():
+            raise ValueError('复核记录在登记后变化，须重新登记')
+        return fresh
+
+    try:
+        current_bound = _action_check(rec)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return fail(1, '发送前门禁重验失败：' + str(exc))
+
     # 发送前重算产物摘要：回执里的摘要只证「复核时是哪一版」，证不了「现在还是那一版」。
     # 不重算就会出现「改了稿照样发」——门禁端会拦，发送端不能成为缺口（2026-10-30 全链路测试暴露）。
     bound = rec.get("version_evidence") or {}
@@ -200,6 +224,12 @@ def main(argv=None):
     try:
         with file_lock(folder / "_处理回执.json.lock"):
             rec = json.loads(rp.read_text(encoding="utf-8-sig"))
+            try:
+                fresh = _action_check(rec)
+                if fresh != current_bound:
+                    raise ValueError('回执在发送准备期间变化，请按当前版本重新核对')
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                return fail(1, '发送临界区重验失败：' + str(exc))
             _art_dig = art_digest(bound)
             for d in (rec.get("deliveries") or []):
                 if d.get("delivery_id") == did:

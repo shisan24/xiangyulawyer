@@ -27,6 +27,9 @@ from lawyer_deadline_core import (  # noqa: E402
     MILESTONE_STATUS,
     TERMINAL_STATUS,
     needs_receipt,
+    date_quality,
+    parse_date,
+    status_class,
     resolve_window,
 )
 
@@ -89,17 +92,14 @@ def parse_deadlines(text, today):
             result['milestones'].append({'case':case,'task':task,'deadline':deadline,
                                          'status':status,'line':num})
             continue
-        try:
-            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',deadline): raise ValueError()
-            days=(date.fromisoformat(deadline)-today).days
-        except ValueError:
-            # 约期（如「约 2027-03 上旬」）与「待核实」不是格式错误：单列登记，
-            # 既不据以推算期限，也不每天把同一批未定日期当问题重复报出。
-            if not deadline or re.search(r'待核|待定|未定|约|视|以.*为准',deadline):
-                result['pending'].append({'case':case,'task':task,'deadline':deadline or '（空）','status':status or '未登记','line':num})
-            else:
-                result['issues'].append(f'第{num}行 [{case}] {task}：日期格式无法解析（{deadline}），未纳入期限判断。')
+        quality = date_quality(deadline)
+        if quality == 'invalid':
+            result['issues'].append(f'第{num}行 [{case}] {task}：日期格式无法解析（{deadline}），未纳入期限判断。')
             continue
+        if quality == 'tentative' or status_class(status) == 'unknown':
+            result['pending'].append({'case':case,'task':task,'deadline':deadline or '（空）','status':status or '未登记','line':num})
+            continue
+        days=(parse_date(deadline)-today).days
         if not case or not task:
             result['issues'].append(f'第{num}行案件或事项为空，请核对原台账。')
         # 每日提要的窗口更窄：默认 15 天（可配 `deadline_brief_days`），比工作台面板的 30 天保守。
@@ -124,7 +124,7 @@ def deadline_report(path,today=None):
         lines.append(f"- [{x['case']}] {x['task']}：{x['deadline']}；{x['kind']}；台账状态：{x['status']}（第{x['line']}行）。")
     if report['pending']:
         brief='、'.join(dict.fromkeys(str(p['case']) for p in report['pending']))
-        lines.append(f"- 另有{len(report['pending'])}条登记为约期或待核实，不纳入期限判断，需待送达或裁判结果核定后补具体日期：{brief}（逐条见台账）。")
+        lines.append(f"- 另有{len(report['pending'])}条日期或状态待核，不纳入期限判断：{brief}（逐条见台账）。")
     if report['milestones']:
         lines.append(f"- 另有{len(report['milestones'])}项状态为「已发生事件」（已开庭/已提交/已缴费/已续冻/已解除）"
                      "——事件发生不等于事项办结，请确认是否仍需后续动作：")
@@ -174,7 +174,7 @@ def deadline_brief(path,today=None):
         lines.append(f"- [{x['case']}] {x['task']}：{x['deadline']}；台账状态：{x['status']}（第{x['line']}行）。")
     if report['pending']:
         brief='、'.join(dict.fromkeys(str(p['case']) for p in report['pending']))
-        lines.append(f"- 另有{len(report['pending'])}条为约期或待核实，未纳入期限判断：{brief}（逐条见台账）。")
+        lines.append(f"- 另有{len(report['pending'])}条日期或状态待核，未纳入期限判断：{brief}（逐条见台账）。")
     if report['milestones']:
         brief='、'.join(dict.fromkeys(f"[{x['case']}] {x['task']}（{x['status']}）" for x in report['milestones']))
         lines.append(f"- 另有{len(report['milestones'])}项状态为已发生事件（不等于办结，请确认后续）：{brief}")
@@ -271,27 +271,16 @@ def _embedded_plugin_source(directory, skills_root):
 
 
 def skills_health(home):
-    import yaml
+    from skill_inventory import collect_skill_inventory
+    inventory=collect_skill_inventory(home)
+    if not inventory['scan_complete']:
+        raise ValueError('技能扫描未覆盖：'+str(inventory['issues']))
     skills=home/'skills'
-    issues=[]; names={}; count=0; embedded=[]
-    for p in sorted(skills.rglob('SKILL.md')):
-        relative_dirs = p.relative_to(skills).parts[:-1]
-        if any(s.startswith('.') for s in relative_dirs) or any(s.casefold() == 'references' for s in relative_dirs): continue
-        # 宿主技能内 plugins/.../skills/<name>/SKILL.md 是随包资源，不是第二个活动根。
-        # 只识别这条确切路径形态；真正独立目录下的同名技能仍报告重名。
-        if _embedded_plugin_source(str(p.parent), str(skills)):
-            embedded.append(str(p.relative_to(skills))); continue
-        count+=1
-        txt=read(p)
-        try:
-            if not txt.startswith('---'): raise ValueError('缺少frontmatter')
-            fm=yaml.safe_load(txt.split('---',2)[1])
-            if not isinstance(fm,dict) or not fm.get('name') or not fm.get('description'): raise ValueError('缺少name/description')
-            name=fm['name']
-            if name in names: issues.append(f'重名：{name}（{names[name]}；{p.relative_to(skills)}）')
-            names[name]=str(p.relative_to(skills))
-        except (ValueError,yaml.YAMLError,IndexError) as e: issues.append(f'{p.relative_to(skills)}：{type(e).__name__}')
-        if len(txt)>20000: issues.append(f'长入口：{p.relative_to(skills)}（{len(txt)}字符），候选重构时保留全文到references，不自动精简。')
+    issues=[str(x['path'])+'：'+x['code']+' '+x['detail'] for x in inventory['issues']]
+    count=inventory['counts']['scanned']; embedded=[]
+    for row in inventory['entries']:
+        if row['chars']>20000:
+            issues.append(f"长入口：{row['relative_path']}（{row['chars']}字符），保留全文，不据长度自动精简。")
     if not issues and not embedded:return ''
     lines=[f'技能只读体检：{count}份活动入口，{len(issues)}条结构提示。']
     lines.extend('- '+s for s in issues)

@@ -13,6 +13,7 @@ source: https://github.com/shisan24/xiangyulawyer
 **适用场景**：合同审查、批注和修改意见交付；区分审查与改稿，绑定原文条款、实际风险和可执行建议。
 
 ## ⛔ 强制前置（每次审查必做，交付前逐项打勾）
+本节完整办理与文件验收针对正式合同审查、已授权修订，以及涉及实质权利、期限或责任的任务。低影响的单条款含义快问，只核本次指定原文、立场和必要依据，回复交代范围，不要求同项目历史检索、空计划、空台账或修订专用文件链；不能因篇幅短而豁免高后果事项。下文修订版脚本、修订台账与净版只用于相应修订交付，正式纯审查沿用 contract_review 的产物和检查，不制造修订件。
 **参数分工不可混用（踩过）**：`--source` 只负责**既有修订与批注的保全**（`revision_integrity`／`comment_integrity`），**不承担文本完整性比对**——拿它去查“表格丢了”会得到 `ok=true`，那是比错了参数、不是门禁漏检；全文完整性（含表格及其单元格文字）必须用 `--expected` 与净版比对（整张表格丢失、表内单元格数值改动都会命中 `accepted_text` fail）。`document_coverage` 只报计数（段落含表格单元格、表格数），不做源件对比。造带真实批注的合成件：python-docx 无批注 API——手工把 `word/comments.xml` 作为 Part 挂上并 `relate_to(RT.COMMENTS)`，再在目标段插 `commentRangeStart/End` ＋ 一个带 `commentReference` 的 run，门禁即可读到该批注；删掉批注的对照件用来验证 `comment_integrity` 确能拦住。
 1. **交付说明固定留「技能执行自查」栏**：本次读了哪几篇 reference、哪些强制步骤已执行、门禁脚本的实际输出（pass/warn/fail 与命中项）、哪些材料标记为未读。该栏是自查记录，不是可选装饰。
 
@@ -22,6 +23,15 @@ source: https://github.com/shisan24/xiangyulawyer
 | 复核 | 要求检查现版或落实情况 | 对照上轮问题编号与现版；无修改要求只报告，有则在范围内修复 |
 上方“强制前置”六项在不同模式下各有落点：审查模式只出意见与拟填内容，不落修订；修订模式才执行缺栏新增、净版基线同步等动作。**门禁 `ok=true` 但必要检查被 skip（未传 `--source`、未传 `--ledger` 等），不算正式交付通过**；正式修订件必须传适用参数。
 
+## 出稿后复核（改稿方向与文本完整性）
+四项硬检管格式与修订结构，这一节管「改得对不对」。修订稿出完不直接交，过一遍：
+
+## 修订出稿后的方向复核（技术通过 ≠ 改对了）
+- profile：contract（合同）／litigation（诉讼）／opinion（意见书）／research（报告）／common；非合同类不再套用修订检查。
+- `certified=true` 只表示**六项基础检查**都有坏样本证明会失败；专项与编排层用回归用例验证，不在这个字段里。无样本只能是 unverified，不得当作通过。
+- 不阻塞的检查等于装饰（Dagster 默认不阻塞的教训）：gate 结论必须被回执状态机消费，否则只能当提示用并在交付说明注明。
+1. **格式不止字体名**：字体集合为子集只证明没引入新字体，不证明格式没有回归——字号、对齐、缩进、行距、分页都要与源件逐段比对，偏离的列出段落号。整段删除也不是一律错误：源件把一句话硬折成多段时，合并才能改；这类做成清单＋理由字段，不搞一刀判 fail。
+
 ## 修订文字的硬性文字规则（门禁会判 fail，出稿前自检）
 1. 新增文字同样不得出现破折号、ASCII 引号、半角逗号／冒号／问号；`1、`不用`1.`。插入文字不得误继承条号样式（取**被替换原文 run**的格式，不取段落首个 run，否则整段新增变粗体）。
 
@@ -29,7 +39,7 @@ source: https://github.com/shisan24/xiangyulawyer
 - 每份单独跑门禁与独立质控，不拿同批已通过的那份替代；交付说明按楼栋分文件，不合并成一份声称整包通过。
 
 ## 门禁脚本用法（省返工）
-- `case_gate.py` 必须同时给 `--expected 净版.docx`，否则 `accepted_text` 判 skip 而顶层仍 `ok=true`——只看顶层就以为全文完整性已比对。
+- 修订模式的 `case_gate.py --profile contract` 必须传 `--clean 净版.docx` 做接受态比对，并以 release_ready 判断是否放行；底层 `contract_review_gates.py` 对应参数才是 `--expected`，两者不可混用。纯审查走 contract_review，不要求净版，不能为执行修订检查制造未授权产物。
 - `add_comments_para_level.py 目标.docx items.json --dry-run` 先验锚点：锚点按"段落可见文本前缀"唯一匹配（跳过 `w:delText`），命中 0 或多个直接拒写；确认后去掉 `--dry-run`，脚本**就地写入**，先 `cp` 一份到 `_work/`。
 
 ## 记录滞后于产物的断点（不是断在出件前）
@@ -65,3 +75,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 ## 接续中断件与出件收口
 - 出件顺序固定：改台账 → 台账校验 `ok=true` → 最后跑 `case_gate`（含 `--samples`）→ 此后不再改动台账与成品。台账 `gates` 只能是 `G0`–`G9`；额外门禁证据写 `iteration.gate_evidence`，否则校验器报「G0必须为pass」。
+
+## B2 模式与材料绑定的现役入口
+正式纯审查：case_gate.py <审查意见.docx> --source <来源合同.docx> --profile contract_review --qa <真实复核记录> --samples <坏样本目录> --material-evidence <阅读凭据> --material-scope <材料根> --material-table <清点表> --out <门禁JSON>。不要求 clean、ledger 或 protected；专业风险、来源条款定位与代理立场仍须真实复核。
+正式修订沿用 contract、source、clean、ledger、protected 及现有专项，另加上述三个 material 参数。新门禁为 lawyer-gate/v2，材料证据在生成、完成登记、续办和再次发送时分别重验；qa 要包含当前产物、来源及材料集合摘要（至少前 12 位），单有“通过”二字不够。旧回执保留历史核验，不自动升级为新放行。仅聊天审查或明确先不出 Word，不强制产出 DOCX 来跑文件门禁。

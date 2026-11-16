@@ -1,6 +1,6 @@
 ---
 name: legal-contract-revision-qc
-description: 合同增量修订、修订模式和批注验收；以最后手改版为基线，核最小变更、结构、引用和文件完整性。
+description: 合同增量修订与修订版验收；修订版以原稿为基线呈现全部改动，内容以最后手改版为准。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # legal-contract-revision-qc
 
-**适用场景**：合同增量修订、修订模式和批注验收；以最后手改版为基线，核最小变更、结构、引用和文件完整性。
+**适用场景**：合同增量修订与修订版验收；修订版以原稿为基线呈现全部改动，内容以最后手改版为准。
 
 ## 方法框架
 

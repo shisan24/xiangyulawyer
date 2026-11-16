@@ -6,6 +6,14 @@
 - v3.3（2026-09-28）：与 devops/skill-health-repair/scripts/skill_health_check.py 对齐——
   新增 frontmatter YAML 语法、块标量 desc（>- / |-）解析、desc 过短（≤15 字）、正文日志痕迹检测；
   误报排除扩展：website/ 源码路径、单字符占位引用（如 references/X.md 行文占位）。
+- v3.4（2026-11-01）：两条误报修复——①HERMES_HOME 下带子目录的运行期文件
+  （HERMES_HOME/lawyer-os/scripts/…）按运行根拼子路径解析；②xxx/XXXX 占位名引用不计入断链。
+  与 canonical（skill-health-repair/scripts/skill_health_check.py）同版本号、同规则。
+- v3.5（2026-11-10）：与 canonical 同步——新增 references 下 .md 的 Markdown 链接维度
+  （先按文件所在目录解析，再退技能根与 scripts 挂载点；行内/围栏代码与越出技能库的
+  外部文档不报；归档副本 workbench-v2 跳过），并补 SKILL.md 内裸文件名链接的假阴性。
+- v3.6（2026-11-11）：同上维度补精度规则——以 ../ 开头的链接目标按所在目录解析
+  失败后再试技能根（references 下确有按技能根写的既有约定）；真实库实测只消除该 1 条。
 输出：=== 复检（v3.3 四类引用+frontmatter+desc）: N 个问题 === + 逐条问题行。
 """
 import os, re, sys
@@ -15,7 +23,8 @@ try:
 except ImportError:
     yaml = None
 
-SKILLS_ROOT = r"[本地路径]"
+SKILLS_ROOT = (os.environ.get("SKILLS_AUDIT_ROOT")
+               or r"[本地路径]")
 
 
 def _embedded_plugin_source(directory, skills_root):
@@ -209,9 +218,15 @@ def _markdown_issues(text, rel, name):
         # 只报能确认为目录限定资产路径的链接目标。裸标识符、URL 变量名或中文
         # 占位（如 (check_all_link)、(URL)、(链接)）不是技能资产，按行文示例处理；
         # 行内代码里的 markdown 语法示例同理，属于被说明的写法而非引用承诺。
-        if dirname == 'link' and '/' not in path:
-            continue
         if any(s <= start and end <= e for s, e in code_spans):
+            continue
+        if dirname == 'link' and '/' not in path:
+            # 2026-11-10：裸文件名链接此前被静默放过——链接目标是不带目录的裸文件名、
+            # 而文件又不存在时未报，属假阴性。只看资产扩展名白名单内的目标，其余按行文示例处理。
+            if not _asset_ext(path) or path.startswith('..'):
+                continue
+            if not os.path.exists(os.path.join(rel, path)):
+                issues.append(f'[broken-link] {name} → {path}')
             continue
         if not os.path.exists(os.path.join(rel, path)):
             issues.append(f'[broken-{dirname}] {name} → {path}')
@@ -241,6 +256,10 @@ def _owner_skill(text, match, skill_dirs, name):
                 r"(?:见|位于|in)\s+([A-Za-z][A-Za-z0-9_\-]+)\s*$",
                 r"([A-Za-z][A-Za-z0-9_\-]+)\s*(?:技能)?\s*的\s*(?:\[|\[[^\]]*\]\()?$",
                 r"([A-Za-z][A-Za-z0-9_\-]+)\s+技能\s*$",
+                # 2026-10-23：行文写「`<技能>` 技能内 `references/x.md`」时，
+                # 旧写法要求「技能」后即行尾，命中不了「技能内／技能里的」，
+                # 于是把对方技能里真实存在的资产报成本技能断链（实测 windows-disk-space-cleanup）。
+                r"([A-Za-z][A-Za-z0-9_\-]+)\s*技能\s*(?:内|里|中)\s*(?:的\s*)?$",
                 r"([A-Za-z][A-Za-z0-9_\-]+)\s*「[^」\n]*」节\s*$",
                 r"([A-Za-z][A-Za-z0-9_\-]+)（其[^）。\n]{0,60}与\s*$"]
     for pattern in patterns:
@@ -251,6 +270,129 @@ def _owner_skill(text, match, skill_dirs, name):
     if owner and owner.group(1) != name:
         return skill_dirs.get(owner.group(1)) or os.path.join(os.path.dirname(skill_dirs[name]), owner.group(1))
     return None
+
+
+# 只有这些扩展名算技能资产；`.url`、`$img.Width` 这类片段不是文件引用。
+_ASSET_EXTS = ("md", "py", "ps1", "bat", "sh", "cmd", "json", "js", "yaml", "yml",
+               "txt", "docx", "xlsx", "pptx", "html", "css", "png", "jpg", "jpeg", "svg")
+
+# 归档副本内的链接指向历史快照，不作为当前断链（与 .archive 同理）。
+# 其中 workbench-v2 是书本全文归档（2026-11-10 实测占全库 references md 的 674/3161），
+# 排除它等于声明这部分不查；该口径写在 docstring，不只在报告里。
+_ARCHIVE_DIRS = (".archive", "__pycache__", "workbench-v2")
+
+# 以这些目录开头的目标允许从技能根再解析一次（作者常按技能根写 references/…）。
+_ROOT_SCOPED = ("references/", "scripts/", "templates/", "assets/")
+
+
+def _asset_ext(path):
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    return ext if ext in _ASSET_EXTS else None
+
+
+def _code_spans(text):
+    """围栏代码块与行内代码的字符区间；写在其中是语法示例，不是引用承诺。
+
+    围栏按 ```/~~~ 成对闭合，未闭合的按到文件尾（渲染器同样视作代码块）；
+    行内代码支持任意长度的反引号串（``…`` 与 `…` 等长配对）。
+    """
+    spans = []
+    pos = 0
+    fence = None
+    start = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence is None and marker:
+            fence = marker.group(1)[0] * 3
+            start = pos
+        elif fence is not None and marker and marker.group(1).startswith(fence):
+            spans.append((start, pos + len(line)))
+            fence = None
+        pos += len(line)
+    if fence is not None:
+        spans.append((start, len(text)))
+    for span in re.finditer(r"(`+)([^\n]+?)\1", text):
+        spans.append((span.start(), span.end()))
+    return spans
+
+
+def _link_status(path, base, rel, home, skills_root):
+    """Markdown 链接目标的状态：found / missing / external。
+
+    相对路径按所在目录解析；以 references/scripts/templates/assets 开头的目标再退技能根
+    （作者按技能根写的常见写法）。以 ../ 开头的目标同样再试一次技能根：references 下的
+    文件存在「路径按技能根写」的既有写法（self-improving-agent 的 references 正文明写此约定），
+    只按所在目录解析会把它报成断链。越出技能根但仍落在技能库内＝少退/多退一级的断链，报；
+    越出技能库＝上游仓库或系统路径，判 external 不报。
+    """
+    norm_rel = os.path.normpath(rel)
+    candidates = [os.path.join(base, path)]
+    _p = path.replace("\\", "/")
+    if _p.startswith(_ROOT_SCOPED) or _p.startswith("../"):
+        candidates.append(os.path.join(rel, path))
+    for candidate in candidates:
+        if os.path.exists(os.path.normpath(candidate)):
+            return "found"
+    if path.replace("\\", "/").startswith("scripts/") and os.path.exists(os.path.join(home, path)):
+        return "found"
+    normal = os.path.normpath(os.path.join(base, path))
+    norm_root = os.path.normpath(skills_root)
+    if normal == norm_rel or normal.startswith(norm_rel + os.sep):
+        return "missing"
+    if normal == norm_root or normal.startswith(norm_root + os.sep):
+        return "missing"
+    return "external"
+
+
+def _support_links(rel, name, skill_dirs, skills_root):
+    """支撑文件（references 下的 .md）里的 Markdown 链接检查（2026-11-10 新增）。
+
+    支撑文件的相对路径先按**文件所在目录**解析（与 SKILL.md 同根解析不同）：
+    references/recipes/a.md 里的 ../../SKILL.md 指向技能根，少退一级就是真实断链。
+    只解析链接真实 target，显示名不参与；代码区间内的写法示例不报；只报资产扩展名
+    白名单内的目标；行文点名的技能归属不作豁免（与 _markdown_issues 的「显式目标
+    不可替换」同一教义），避免同名串在前面出现时吞掉本技能的真实断链。
+    """
+    from urllib.parse import unquote, urlsplit
+    issues = []
+    refs_root = os.path.join(rel, "references")
+    if not os.path.isdir(refs_root):
+        return issues
+    home = os.environ.get("HERMES_HOME") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "hermes")
+    for base, dirs, files in os.walk(refs_root):
+        dirs[:] = sorted(d for d in dirs if d not in _ARCHIVE_DIRS)
+        for fname in sorted(files):
+            if not fname.lower().endswith(".md"):
+                continue
+            path = os.path.join(base, fname)
+            label = os.path.relpath(path, rel).replace("\\", "/")
+            try:
+                with open(path, encoding="utf-8") as source:
+                    text = source.read()
+            except Exception as e:
+                issues.append(f"[读取失败-support] {name}/{label}: {e}")
+                continue
+            spans = _code_spans(text)
+            spans += [(span.start(), span.end()) for span in re.finditer(r"(?s)<!--.*?-->", text)]
+            for start, end, target in _markdown_targets(text):
+                if any(s <= start < e for s, e in spans):
+                    continue
+                if not target or target.startswith("#"):
+                    continue
+                if urlsplit(target).scheme or target.startswith("//"):
+                    continue
+                target_path = unquote(target.split("#", 1)[0]).strip()
+                if not target_path or any(ch in target_path for ch in "<>{}$*"):
+                    continue
+                if re.match(r"(?:\./)?(?:apps|packages|src|node_modules|examples|docs|website)/", target_path):
+                    continue
+                if not _asset_ext(target_path):
+                    continue
+                if _link_status(target_path, base, rel, home, skills_root) != "missing":
+                    continue
+                issues.append(f"[broken-support-link] {name}/{label} → {target_path}")
+    return issues
 
 
 issues = []
@@ -330,6 +472,9 @@ for rel in sorted(set(skill_dirs.values())):
             # 排除单字符占位引用（行文示例，如 references/X.md；2026-09-28）
             if len(os.path.splitext(ref)[0]) <= 1:
                 continue
+            # 排除占位名（xxx/XXXX 这类行文示例，如「把 references/xxx.md 全抽出验证」；2026-11-01）
+            if re.fullmatch(r"[xX]+", os.path.splitext(ref)[0]):
+                continue
             # 排除带存在性判定的可选挂载路径（if ... exists / .exists()）：运行时开关，非缺失资产。
             # 判定细则见 _optional_mount（按引用名、只看所在行；2026-10-13 修正）。
             if _optional_mount(t, dirname, ref, m):
@@ -350,6 +495,17 @@ for rel in sorted(set(skill_dirs.values())):
             _trim = _prefix.rstrip("/")
             if _trim.endswith(("SKILL_DIR", "HERMES_SKILL_DIR", "{baseDir}", "{SKILL_DIR}")):
                 if not os.path.exists(os.path.join(rel, dirname, ref)):
+                    issues.append(f"[broken-{dirname}] {name} → {dirname}/{ref}")
+                continue
+            # HERMES_HOME 下的子目录（如 HERMES_HOME/lawyer-os/scripts/x.py）按运行根拼子路径解析；
+            # 只看「前缀以 HERMES_HOME 结尾」会漏掉带子目录的真实运行期文件（2026-11-01 实测 lawyer-workbench）。
+            _hm = _prefix.rfind("HERMES_HOME")
+            if _hm != -1 and "/" in _prefix[_hm:]:
+                _home_sub = os.environ.get("HERMES_HOME") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "hermes")
+                _sub = _prefix[_hm + len("HERMES_HOME"):].strip("/")
+                # 前缀在 dirname 之前就断了（如 HERMES_HOME/lawyer-os/），故须补回 dirname 这一段。
+                if not (os.path.exists(os.path.join(rel, dirname, ref))
+                        or os.path.exists(os.path.join(_home_sub, _sub, dirname, ref))):
                     issues.append(f"[broken-{dirname}] {name} → {dirname}/{ref}")
                 continue
             if ("[本地路径]" in _prefix or _prefix.startswith("~")
@@ -382,13 +538,17 @@ for rel in sorted(set(skill_dirs.values())):
                 if not found:
                     issues.append(f"[broken-{dirname}] {name} → {dirname}/{ref}")
 
+    issues.extend(_support_links(rel, name, skill_dirs, SKILLS_ROOT))
 _seen = set(); _unique = []
 for _i in issues:
     if _i in _seen:
         continue
     _seen.add(_i); _unique.append(_i)
 issues = _unique
-print(f"=== 复检（v3.3 四类引用+frontmatter+desc）: {len(issues)} 个问题 ===")
+_support_count = sum(1 for _i in issues if _i.startswith("[broken-support-link]"))
+if _support_count:
+    print(f"=== 其中支撑文件链接: {_support_count} ===")
+print(f"=== 复检（v3.6 四类引用+支撑文件链接+frontmatter+desc）: {len(issues)} 个问题 ===")
 for i in issues:
     print(" ", i)
 print("DONE")

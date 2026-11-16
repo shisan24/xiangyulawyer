@@ -50,7 +50,7 @@ for key in ["M1民事审判指导", "M25民事审判指导", "M50民事审判指
 targets["民事审判"] = [(os.path.basename(p), p) for p in picks_ms]
 
 # 5. 刑事审判参考（抽 5：1-40 辑目录首本 / 41-77 首本 / 78-109 首本 / 135-148 首本 / 1-115 合集首本）
-xs_root = os.path.join(base, "刑事审判参考1-148 集【清晰】")
+xs_root = os.path.join(base, "刑事审判参考1-148 集清晰")
 xs = glob.glob(os.path.join(xs_root, "1.刑事审判参考1-40辑", "*.pdf"))
 xs += glob.glob(os.path.join(xs_root, "2.刑事审判参考41-77辑", "*.pdf"))
 xs += glob.glob(os.path.join(xs_root, "3.刑事审判参考78-109辑", "*.pdf"))

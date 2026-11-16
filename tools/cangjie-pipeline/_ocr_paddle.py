@@ -19,7 +19,7 @@ from paddleocr_mcp.inference.paddleocr_vl.aistudio import PaddleOCRVLAIStudioInf
 
 SRC_BASE = r"[本地路径]）"
 OUT_BASE = r"[本地路径]"
-TOKEN = "【密钥已移除】"
+TOKEN = "已移除"
 MODEL = "PaddleOCR-VL-1.6"
 
 BOOKS = [

@@ -22,6 +22,7 @@ source: https://github.com/shisan24/xiangyulawyer
 ## 六、python-docx run 级修改陷阱（在原文件上修订时）
 1. **Run 包装对象比较陷阱**：`p.runs` 每次访问生成新的 Run 对象，`r is not carrier` 恒为 True，会把载体 run 也删掉（段落变空且难发现）。**必须比较 `r._element is not carrier._element`**
 2. **多 run 段落逐 run 赋值会文本叠加**：用 set_text 模式——新文本写入载体 run（优先选 eastAsia=目标字体如方正仿宋_GB2312 的 run），删除其余 run 的 `_element`
+3. **落款和日期必须 keep_with_next 绑在一起**，否则整块被挤到第三页，只剩“妥否，请审阅”和落款两行。
 
 ### 双模式判定
 | formal-draft（正式发文草稿）| 通用正式党政机关公文草稿/排版稿 | 只生成草稿或排版稿，不表示已签发；文号由机关流程分配、印章由正式用印流程加盖，不伪造 |

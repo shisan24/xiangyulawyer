@@ -1,6 +1,6 @@
 ---
 name: legal-analysis-style
-description: 法律分析与研究汇报的成稿风格规范。触发：判决分析、再审研究、类案汇报的成稿或去AI味改写，用户要求简短版时。
+description: 法律分析、汇报PPT与讲稿的成稿风格规范。触发：判决分析、类案汇报、报价方案成稿。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # legal-analysis-style
 
-**适用场景**：法律分析与研究汇报的成稿风格规范。触发：判决分析、再审研究、类案汇报的成稿或去AI味改写，用户要求简短版时。
+**适用场景**：法律分析、汇报PPT与讲稿的成稿风格规范。触发：判决分析、类案汇报、报价方案成稿。
 
 ## 语体
 - 篇幅服从判断密度。完整论证用长版；被要求"简短的点"时每条论点压到一行（结论＋金额＋事由），保留表格，删除全部铺陈与跨段重复，先给简版、不反问是否需要长版。

@@ -68,6 +68,9 @@ def main():
         for root, dirs, files in os.walk(src):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
             for f in files:
+                # 已知坏件不进公开库（源端即语法错误，发布即为坏码）；
+                if ".broken." in f or f.endswith(".pyc"):
+                    continue
                 sp = os.path.join(root, f)
                 rel = os.path.relpath(sp, src)
                 dp = os.path.join(dst, rel)

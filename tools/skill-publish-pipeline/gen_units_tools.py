@@ -22,7 +22,11 @@ GROUPS = [
     # 不进公开库：正文/引文有版权风险、文件仍在变动。新增书目录时在此登记（2026-10-16 登记）。
     ("tools/cangjie-pipeline", r"[本地路径]", PY, ["__pycache__", "raw", "raw_ocr_paddle",
      "raw_clean", "src", "_extracted", "candidates", "pdf", "zip", "out", "_skill_backup",
-     "_garble_ocr", "zhixing-gongzuo-zhidao", "ai-legal-claude"]),
+     "_garble_ocr", "zhixing-gongzuo-zhidao", "ai-legal-claude",
+     # 2026-11-16：逐书的 build 脚本内嵌该书摘编正文（原则原文／案例叙述），属「书籍摘编」——
+     # 版权不明且含真实案例当事人，公开即不可撤回。仅保留通用管线脚本，逐书目录待用户明确授权后再放。
+     "minshi-shenpan-zhidao", "xingshi-shenpan-cankao", "wenshu-fanben-xiezuo",
+     "ebooks-2026", "xinguizong"]),
     # 注：[本地路径] 整组已剔除——该组脚本内嵌名单型数据（属于数据本身，
     # 不是可框架化的工具），换谁发布都不该带上。范围排除项统一登记在 gen_publishable.py。
     ("tools/mineru", r"[本地路径]", PYMD, []),

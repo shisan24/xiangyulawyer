@@ -103,8 +103,10 @@ function ActionBtn({ tone, onClick, disabled, children }) {
 function PendingSessionCard({ s, matters, onMerge, onIgnore }) {
   const acts = Array.isArray(s.activities) ? s.activities : []
   const sug = s.suggested_target
-  const defaultTarget = sug ? (sug.matter_id || sug.matter_name) : ''
-  const [target, setTarget] = useState(defaultTarget)
+  const [selection, setSelection] = useState(null)
+  const recommended = sug && matters.find(m => (m.id || m.name) === (sug.matter_id || sug.matter_name))
+  const target = selection ?? (recommended ? (recommended.id || recommended.name) : '')
+  const targetMatter = matters.find(m => (m.id || m.name) === target)
   return jsxs('div', {
     className: 'flex flex-col gap-1.5 rounded-lg border border-(--ui-stroke-secondary)/70 px-2.5 py-2',
     children: [
@@ -132,10 +134,10 @@ function PendingSessionCard({ s, matters, onMerge, onIgnore }) {
             children: s.summary
           })
         : null,
-      sug
+      recommended
         ? jsx('div', {
             className: 'text-[0.625rem] text-(--ui-accent)',
-            children: `推荐归并到：${sug.matter_name}（相似度 ${Math.round((sug.score || 0) * 100)}%）`
+            children: `推荐归并到：${recommended.name || recommended.id}（相似度 ${Math.round((sug.score || 0) * 100)}%）`
           })
         : jsx('div', { className: 'text-[0.625rem] text-(--ui-text-tertiary)', children: '暂无相似事项推荐，请手动选择目标。' }),
       jsxs('div', {
@@ -145,8 +147,8 @@ function PendingSessionCard({ s, matters, onMerge, onIgnore }) {
             key: 'target',
             matters,
             value: target,
-            onChange: setTarget,
-            placeholder: sug ? '使用推荐目标' : '选择归并目标事项'
+            onChange: setSelection,
+            placeholder: '选择归并目标事项'
           }),
           jsxs('div', {
             key: 'actions',
@@ -154,10 +156,9 @@ function PendingSessionCard({ s, matters, onMerge, onIgnore }) {
             children: [
               jsx(ActionBtn, {
                 tone: 'primary',
-                disabled: !target,
+                disabled: !targetMatter,
                 onClick: () => {
-                  const tm = matters.find(m => (m.id || m.name) === target)
-                  onMerge(s, tm)
+                  if (targetMatter) onMerge(s, targetMatter)
                 },
                 children: '归并'
               }),

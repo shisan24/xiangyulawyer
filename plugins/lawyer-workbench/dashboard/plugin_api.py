@@ -97,9 +97,101 @@ def _annotate_writable(data: dict) -> dict:
     return data
 
 
+# ── 提要待办并进案件卡（2026-11-04，用户选定 A 方案）──────────────────
+# 工作台的 source of truth 是各案 case.md，而 case.md 的待办自 2026-07 起只勾不增
+# （实测 20 案 88 条待办、未勾选 0 条），于是在办事项全看不见。用户的实际进展落在
+# 每日待办提要里，故把提要条目按主体名归入案件卡，case.md 仍作档案、不改其地位。
+DIGEST_API_PATH = Path(__file__).resolve().parents[2] / "digest-board" / "dashboard" / "plugin_api.py"
+_DIGEST_CACHE: dict = {"at": 0.0, "items": [], "error": ""}
+_DIGEST_TTL = 60.0
+_SUBJECT_STRIP_RE = re.compile(r"[\s·—–\-（）()【】\[\]{}、，,。.；;：:！!？?\"'“”‘’《》/]+")
+
+
+def _norm_subject(s: str) -> str:
+    return _SUBJECT_STRIP_RE.sub("", str(s or "")).lower()
+
+
+def _digest_pending() -> tuple[list, str]:
+    """读 digest-board 的当前待办；失败返回 ([], 原因)，绝不抛异常。"""
+    now = time.time()
+    if _DIGEST_CACHE["at"] and now - _DIGEST_CACHE["at"] < _DIGEST_TTL:
+        return _DIGEST_CACHE["items"], _DIGEST_CACHE["error"]
+    items: list = []
+    error = ""
+    if not DIGEST_API_PATH.exists():
+        error = "digest-board 未安装"
+    else:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_digest_board_api", DIGEST_API_PATH)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            items = list((mod.build_payload() or {}).get("pending") or [])
+        except Exception as exc:      # 插件互不影响：提要读失败只标注，工作台照常返回
+            error = f"{type(exc).__name__}: {exc}"
+    _DIGEST_CACHE.update(at=now, items=items, error=error)
+    return items, error
+
+
+def _attach_digest(data: dict) -> dict:
+    """把提要待办按主体归到案件卡；归属不明的单列，不丢。"""
+    if not isinstance(data, dict) or not data.get("ok"):
+        return data
+    items, error = _digest_pending()
+    rows = []
+    for it in items:
+        title = str(it.get("title") or it.get("text") or "").strip()
+        if not title:
+            continue
+        rows.append({
+            "id": str(it.get("id") or ""),
+            "title": title,
+            "detail": str(it.get("detail") or "")[:400],
+            "category": str(it.get("category") or ""),
+            "subject": str(it.get("subject") or ""),
+            "due_date": str(it.get("due_date") or ""),
+            "days_left": it.get("days_left"),
+            "seen_days": int(it.get("seen_days") or 1),
+            "date": str(it.get("date") or ""),
+        })
+    matters = data.get("matters") or []
+    for m in matters:
+        m["digest_items"] = []
+    orphans = []
+    for row in rows:
+        cand = [_norm_subject(row.get("subject")), _norm_subject(row.get("title"))]
+        cand = [c for c in cand if c and len(c) >= 2]
+        hit = None
+        for m in matters:
+            mn = _norm_subject(m.get("name"))
+            if mn and any(c in mn for c in cand):
+                hit = m
+                break
+        if hit is None:
+            orphans.append(row)
+        else:
+            hit["digest_items"].append(row)
+    for m in matters:
+        its = m["digest_items"]
+        its.sort(key=lambda r: (
+            0 if r.get("days_left") is not None else 1,
+            r.get("days_left") if r.get("days_left") is not None else 999,
+            str(r.get("title") or ""),
+        ))
+        m["digest_open"] = len(its)
+    data["digest"] = {
+        "ok": not error,
+        "error": error,
+        "count": len(rows),
+        "matched": sum(len(m.get("digest_items") or []) for m in matters),
+        "orphan": len(orphans),
+    }
+    data["digest_orphans"] = orphans[:30]
+    return data
+
+
 def _build_payload() -> dict:
     """调用适配层的 build_payload（按需导入，仅适配层文件变化时 reload）。"""
-    import sys
     if str(ADAPTER_DIR) not in sys.path:
         sys.path.insert(0, str(ADAPTER_DIR))
     try:
@@ -114,7 +206,7 @@ def _build_payload() -> dict:
             # 不必重启桌面 serve/gateway。文件未变化时直接复用已加载模块，省去 reload 开销。
             _adapter = importlib.reload(_adapter)
             _ADAPTER_FILE_MTIME[0] = mtime
-        return _annotate_writable(_adapter.build_payload())
+        return _attach_digest(_annotate_writable(_adapter.build_payload()))
     except Exception as exc:  # pragma: no cover - defensive
         return {"ok": False, "error": f"适配层模块导入失败：{exc}"}
 
@@ -153,6 +245,9 @@ async def health() -> dict:
     }
 
 
+_MERGE_LOCK = threading.Lock()
+
+
 @router.post("/merge")
 async def merge(body: dict) -> dict:
     key = str(body.get("key") or "").strip()
@@ -163,7 +258,15 @@ async def merge(body: dict) -> dict:
 
     def _do_merge() -> dict:
         # 与 /workbench 同源：先 reload 适配层，确保使用最新模块与归并台账逻辑
-        _build_payload()
+        payload = _build_payload()
+        selected = None
+        if action == "merged":
+            target_id = target_matter.get("id") if isinstance(target_matter, dict) else None
+            matches = [m for m in payload.get("matters", [])
+                       if target_id and (m.get("id") or m.get("name")) == target_id]
+            if not payload.get("ok") or len(matches) != 1:
+                return {"ok": False, "error": "归并目标已失效，请刷新后重新选择"}
+            selected = matches[0]
         path = _merge_log_path()
         try:
             if path.exists():
@@ -176,11 +279,11 @@ async def merge(body: dict) -> dict:
             entries[:] = [e for e in entries if not (isinstance(e, dict) and e.get("key") == key)]
             if action != "unmerged":
                 entry = {"key": key, "action": action, "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-                if action == "merged" and isinstance(target_matter, dict):
+                if selected is not None:
                     entry["target_matter"] = {
-                        "id": target_matter.get("id"),
-                        "name": target_matter.get("name"),
-                        "category": target_matter.get("category"),
+                        "id": selected.get("id") or selected.get("name"),
+                        "name": selected.get("name"),
+                        "category": selected.get("category"),
                     }
                 entries.append(entry)
             # 唯一临时名（R15）：固定 .json.tmp 会让两次并发写互相覆盖——
@@ -192,8 +295,8 @@ async def merge(body: dict) -> dict:
             back = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(back, dict) or not isinstance(back.get("entries"), list):
                 return {"ok": False, "error": "归并台账写入后读回异常，本次结果不可信；请重试"}
-            if len(back["entries"]) != len(entries):
-                return {"ok": False, "error": f"归并台账写入后读回不一致（{len(back['entries'])}≠{len(entries)}），请重试"}
+            if back["entries"] != entries:
+                return {"ok": False, "error": "归并台账写入后读回不一致，请刷新核查"}
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": f"归并台账写入失败：{exc}"}
         # 归并台账已变化，失效 /workbench 缓存
@@ -205,7 +308,11 @@ async def merge(body: dict) -> dict:
                 cnt[a] = cnt.get(a, 0) + 1
         return {"ok": True, "key": key, "action": action, "merge_stats": {"merged": cnt.get("merged", 0), "ignored": cnt.get("ignored", 0)}}
 
-    return await asyncio.to_thread(_do_merge)
+    def serialized_merge():
+        with _MERGE_LOCK:
+            return _do_merge()
+
+    return await asyncio.to_thread(serialized_merge)
 
 
 def _read_team() -> dict:
@@ -362,7 +469,7 @@ def _read_deadlines() -> dict:
         s = line.strip()
         if not s.startswith("|"):
             continue
-        cols = [c.strip() for c in s.strip("|").split("|")]
+        cols = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
         if not cols:
             continue
         if cols[0] and set(cols[0]) <= set("-: "):  # 分隔行 |---|---|（首格必须非空，否则空行会被误吞）

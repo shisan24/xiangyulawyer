@@ -4,7 +4,7 @@ from pathlib import Path
 from docx import Document
 sys.dont_write_bytecode=True
 ROOT=Path(os.environ.get('DELIVERY_TEST_ROOT') or Path(__file__).resolve().parents[2])
-sys.path.insert(0,str(ROOT/'scripts'))
+sys.path.insert(0,str(ROOT/'scripts'));sys.path.insert(0,str(ROOT/'scripts'/'mail'))
 import lawyer_quality_state as quality
 CG=ROOT/'skills/legal/contract-review-delivery/scripts/case_gate.py'
 READER=ROOT/'lawyer-os/scripts/material_read_gate_check.py'
@@ -21,7 +21,7 @@ class DeliveryTests(unittest.TestCase):
         self.table.write_text('| 材料名称 | 路径 | 页/张 | 已读页码 | 状态 |\n|---|---|---|---|---|\n| source | source.docx | 1 | 全文 | 已读（实质） |\n',encoding='utf-8')
         r=self.call(READER,['--file',self.table,'--scope-dir',self.inputs,'--out',self.evidence,'--json']);self.assertEqual(r.returncode,0,r.stdout)
         snap=json.loads(self.evidence.read_text(encoding='utf-8'))['material_snapshot_sha256']
-        self.qa.write_text(f'clause_trace 通过\nstance_consistency 通过\n结论：通过\n复核方：独立上下文模型（合成测试标签）\n独立执行记录：synthetic-fixture-not-real-review\n{sha(self.src)}\n{sha(self.report)}\n{snap}\n',encoding='utf-8')
+        self.qa.write_text(f'clause_trace 通过\nstance_consistency 通过\n结论：通过\n复核方：合成复核模型（独立上下文：是）\n独立执行记录：synthetic-fixture-not-real-review\n{sha(self.src)}\n{sha(self.report)}\n{snap}\n',encoding='utf-8')
     def tearDown(self):self.tmp.cleanup()
     def call(self,script,args):
         return subprocess.run([sys.executable,'-B',str(script)]+[str(x) for x in args],capture_output=True,text=True,encoding='utf-8',errors='replace')

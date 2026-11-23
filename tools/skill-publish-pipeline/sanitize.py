@@ -37,6 +37,9 @@ MECH_RULES = [
     ("email",    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "邮箱"),
     ("landline", r"(?<!\d)0\d{2,3}[- ]?\d{7,8}(?!\d)", "【固定电话】"),
     ("ipv4",     r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", "本机地址"),
+    # 端口紧跟占位符：ipv4 规则先生效时 `本地端口` 变成「本地端口」，
+    # 后面的 localport 只认 localhost/本机地址 前缀，端口就整段留了下来（2026-11-23 独立质控实测）。
+    ("localport_ph", r"\u3010IP\u3011:\d{2,5}", "本地端口"),
     ("wxid",     r"(?:wxid_[A-Za-z0-9_\-]+|@im\.bot)", "【微信ID】"),
     # 本机绝对路径（含用户名）→ 统一占位
     ("localpath", r"(?:[A-Za-z]:\\{1,2}(?:Users|Desktop|data|Hermes|xwechat|tools|AI-Caches)"

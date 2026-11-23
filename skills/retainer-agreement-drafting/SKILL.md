@@ -1,6 +1,6 @@
 ---
 name: retainer-agreement-drafting
-description: 委托代理协议与报价方案收费表述——基于律所模板修改，固定费/全风险/混合模式，甲方联系人+审级与表述一致约定。
+description: 委托代理协议与报价方案收费表述——基于律所模板修改，固定费/全风险/混合模式及补充协议费率变更，联系人+审级一致。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # retainer-agreement-drafting
 
-**适用场景**：委托代理协议与报价方案收费表述——基于律所模板修改，固定费/全风险/混合模式，甲方联系人+审级与表述一致约定。
+**适用场景**：委托代理协议与报价方案收费表述——基于律所模板修改，固定费/全风险/混合模式及补充协议费率变更，联系人+审级一致。
 
 ### 1. 固定费条款与程序范围分开写
 从固定费加风险模板改为纯固定费时，删除风险代理费及仅服务于该收费模式的告知、收款触发和兜底条款；不能只修改金额而保留旧收费机制。

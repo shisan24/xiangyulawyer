@@ -3,7 +3,7 @@
 
 Reuses the standalone adapter's data functions (case.md discovery, session
 merge log) so the desktop pane has a gateway-native backend and does NOT
-depend on the external 本机地址:8797 adapter process.
+depend on the external 本地端口 adapter process.
 
 Mounted at /api/plugins/lawyer-workbench/ by the gateway plugin loader.
 Read-only for case files; merge actions write only this plugin's own

@@ -1,6 +1,6 @@
 ---
 name: legal-fee-collection
-description: 律所应收律师费催收：台账核对、开票/主体/时效检查、分户催款函。
+description: 律所应收律师费催收：台账核对、开票/主体/时效检查、计量收费账单抗辩自查、分户催款函。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # legal-fee-collection
 
-**适用场景**：律所应收律师费催收：台账核对、开票/主体/时效检查、分户催款函。
+**适用场景**：律所应收律师费催收：台账核对、开票/主体/时效检查、计量收费账单抗辩自查、分户催款函。
 
 ### 一、定位素材
 1. 交付里声明本轮材料范围：哪些笔项有原件，哪些只有台账记载，哪些扫描件未读。

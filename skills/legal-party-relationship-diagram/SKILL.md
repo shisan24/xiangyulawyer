@@ -15,6 +15,9 @@ source: https://github.com/shisan24/xiangyulawyer
 ## 单页 PDF 与多页 PDF 导出
 `chrome --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf=<绝对路径.pdf> file:///<绝对路径.html>`。导出后必须用 fitz 核三件事：页数、每页尺寸（A3＝1191×842pt，A4 横＝842×595pt）、关键标题与金额能在 `get_text()` 里搜到——搜不到通常是标题被拆成两段或文字转成了路径。
 
+## 开庭用一页图：四区版式
+- 交付 PDF＋200dpi PNG 两份：PDF 用于讲与递，PNG 用于发群或插入说明。
+
 ### 忠实性（照既有材料重绘时）
 - **不乱序**：按源语义顺序（日期→箭头→阅读顺序→阶段）；源顺序与时间顺序冲突时不静默选一个，图注记录两种读法。
 - **不越权论证**：节点与连线只放事实与状态，不放论证性判断（不用“本院认为”“构成违约”这类表述）。

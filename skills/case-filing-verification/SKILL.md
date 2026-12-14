@@ -1,6 +1,6 @@
 ---
 name: case-filing-verification
-description: 起草/修改引用合同条款的起诉文书前，核验条款存在性、诉请主体一致性、OCR底稿、送达闭环。
+description: 起草/修改引用合同条款的起诉文书前，核验条款存在性、诉请主体一致性、OCR底稿、送达闭环；含立案窗口提交与退回补正自查。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # case-filing-verification
 
-**适用场景**：起草/修改引用合同条款的起诉文书前，核验条款存在性、诉请主体一致性、OCR底稿、送达闭环。
+**适用场景**：起草/修改引用合同条款的起诉文书前，核验条款存在性、诉请主体一致性、OCR底稿、送达闭环；含立案窗口提交与退回补正自查。
 
 # 起诉材料起草核验（case-filing-verification）
 材料侧先过阅读闸门：所引合同、附件与证据未逐份读完（含扫描件回图核对）时，不进入条款引用与诉请核定，规则见 `HERMES_HOME/lawyer-os/material-read-gate.md`。
@@ -32,3 +32,6 @@ source: https://github.com/shisan24/xiangyulawyer
 
 ## 七、Pitfalls
 - **核验清单必查**：引用的每个条款编号在 OCR 全文里搜得到；诉请每个义务主体在义务条款原文里列得到
+
+## 九、立案窗口提交与退回补正
+三条硬点：①网上立案一类材料一个 PDF、命名按「诉讼地位＋姓名＋材料名称」、不传压缩包，体积上限以受理法院系统提示为准（常见 20M，非全国统一标准）；②金额、利息基数被质疑时用计算表分项复算，不用大段文字争辩；③法院要求转线下或邮寄的，除明确要求外不撤回网上申请、不重复立案。

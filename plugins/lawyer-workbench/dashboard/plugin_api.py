@@ -74,6 +74,9 @@ router = APIRouter()
 # 前端每 30s 轮询一次；TTL 缓存避免每次请求都重建。
 _PAYLOAD_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 _PAYLOAD_TTL = 180.0
+# 单飞：缓存过期时只允许一个线程重建，其余等它算完后直接复用。
+# 全库扫描实测 16s，前端 30s 超时后重试会再触发一次，多路并发会互相拖死。
+_PAYLOAD_REBUILD_LOCK = threading.Lock()
 # 适配层文件 mtime，用于"变化才 reload"（保留热更新，避免每请求 reload 约 4s）
 _ADAPTER_FILE_MTIME = [0.0]
 
@@ -190,7 +193,7 @@ def _attach_digest(data: dict) -> dict:
     return data
 
 
-def _build_payload() -> dict:
+def _build_payload(force_discovery: bool = False) -> dict:
     """调用适配层的 build_payload（按需导入，仅适配层文件变化时 reload）。"""
     if str(ADAPTER_DIR) not in sys.path:
         sys.path.insert(0, str(ADAPTER_DIR))
@@ -206,22 +209,48 @@ def _build_payload() -> dict:
             # 不必重启桌面 serve/gateway。文件未变化时直接复用已加载模块，省去 reload 开销。
             _adapter = importlib.reload(_adapter)
             _ADAPTER_FILE_MTIME[0] = mtime
-        return _attach_digest(_annotate_writable(_adapter.build_payload()))
+        return _attach_digest(_annotate_writable(_adapter.build_payload(force_discovery=force_discovery)))
     except Exception as exc:  # pragma: no cover - defensive
         return {"ok": False, "error": f"适配层模块导入失败：{exc}"}
 
 
-def _cached_payload() -> dict:
-    """TTL 缓存版 build_payload；失败结果不缓存，下次请求重建。"""
-    now = time.time()
+def _fresh_payload() -> dict | None:
     cached = _PAYLOAD_CACHE.get("data")
-    if cached is None or now - float(_PAYLOAD_CACHE.get("at", 0.0)) > _PAYLOAD_TTL:
-        data = _build_payload()
+    if cached is None:
+        return None
+    if time.time() - float(_PAYLOAD_CACHE.get("at", 0.0)) > _PAYLOAD_TTL:
+        return None
+    return cached
+
+
+def _invalidate_payload() -> None:
+    """持锁失效，避免正在进行中的重建把旧数据写回缓存。"""
+    with _PAYLOAD_REBUILD_LOCK:
+        _PAYLOAD_CACHE["data"] = None
+        _PAYLOAD_CACHE["at"] = 0.0
+
+
+def _cached_payload(force: bool = False, force_discovery: bool = False) -> dict:
+    """TTL 缓存版 build_payload；失败结果不缓存，下次请求重建。
+
+    force=True          重建 payload（复用候选清单，约 1 秒）
+    force_discovery=True 连候选清单一起重扫（全树约 10 秒），用于“重新发现”
+    """
+    if not force and not force_discovery:
+        cached = _fresh_payload()
+        if cached is not None:
+            return cached
+    with _PAYLOAD_REBUILD_LOCK:
+        # 等锁期间可能已有别的线程重建完成，再判一次。
+        if not force and not force_discovery:
+            cached = _fresh_payload()
+            if cached is not None:
+                return cached
+        data = _build_payload(force_discovery=force_discovery)
         if data.get("ok"):
             _PAYLOAD_CACHE["data"] = data
-            _PAYLOAD_CACHE["at"] = now
+            _PAYLOAD_CACHE["at"] = time.time()
         return data
-    return cached
 
 
 def _merge_log_path() -> Path:
@@ -229,9 +258,23 @@ def _merge_log_path() -> Path:
 
 
 @router.get("/workbench")
-async def workbench() -> dict:
-    # 同步全库扫描(7-12s)必须在线程池执行，避免阻塞 serve 事件循环导致 WebSocket 断连
-    return await asyncio.to_thread(_cached_payload)
+async def workbench(refresh: bool = False) -> dict:
+    # 同步重建必须在线程池执行，避免阻塞 serve 事件循环导致 WebSocket 断连。
+    # refresh=true 只重建 payload（复用候选清单）；要重扫目录用 /rediscover。
+    return await asyncio.to_thread(_cached_payload, bool(refresh), False)
+
+
+@router.post("/rediscover")
+async def rediscover() -> dict:
+    """强制重扫发现目录（全树），用于新建案件后不想等 30 分钟缓存。"""
+    data = await asyncio.to_thread(_cached_payload, True, True)
+    discovery = data.get("discovery") or {}
+    return {
+        "ok": bool(data.get("ok")),
+        "matters": len(data.get("matters") or []),
+        "scan_cached_at": discovery.get("scan_cached_at"),
+        "warnings": data.get("warnings") or [],
+    }
 
 
 @router.get("/health")
@@ -300,7 +343,7 @@ async def merge(body: dict) -> dict:
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": f"归并台账写入失败：{exc}"}
         # 归并台账已变化，失效 /workbench 缓存
-        _PAYLOAD_CACHE["data"] = None
+        _invalidate_payload()
         cnt: dict[str, int] = {}
         for e in entries:
             if isinstance(e, dict):
@@ -687,7 +730,7 @@ def _toggle_todo_sync(record: str, text: str, done: bool,
                 rolled = f"回滚失败，请手工用备份恢复：{exc}"
             return {"ok": False, "backup": str(bak), "error": f"写入后读回不一致，判定失败（{rolled}）"}
 
-        _PAYLOAD_CACHE["data"] = None  # 写回成功：失效 /workbench 缓存，确保下次拉取到最新状态
+        _invalidate_payload()  # 写回成功：失效 /workbench 缓存，确保下次拉取到最新状态
         return {"ok": True, "record": str(rp), "text": text, "done": done, "line": target + 1,
                 "backup": str(bak), "sha256": hashlib.sha256(back).hexdigest()}
 

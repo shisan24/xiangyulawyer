@@ -16,12 +16,16 @@ Mounted under /api/plugins/digest-board/ by the gateway plugin loader.
 """
 from __future__ import annotations
 
+import asyncio
 import difflib
 import hashlib
 import json
 import os
 import re
+import threading
 import time
+from collections import Counter
+from functools import lru_cache
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -96,6 +100,9 @@ STATE_PATH = Path(__file__).resolve().parent.parent / "state.json"
 # 缓存 TTL 与轮询周期对齐；写操作（set_action）会立即失效缓存。
 _PAYLOAD_CACHE: dict = {"at": 0.0, "data": None}
 _PAYLOAD_TTL = 60.0
+# 单飞：多路并发轮询在缓存过期时只允许一个线程重建，其余等它算完后直接复用，
+# 避免每个 30s 超时的请求各自触发一次全量重建（雪崩）。
+_PAYLOAD_REBUILD_LOCK = threading.Lock()
 
 
 def _hermes_home() -> Path:
@@ -362,7 +369,7 @@ def _split_item(text: str) -> tuple[str, str]:
 def _category(section: str, text: str) -> str:
     kind = _section_kind(section)
     # 时限与已完成按**分节**判定，不看正文有没有法律词：
-    # 「客户单位续封，11-18 届满」不含「执行/起诉」这类词，被判进「其他」后就不置顶，
+    # 「批量续封，11-18 届满」不含「执行/起诉」这类词，被判进「其他」后就不置顶，
     # 结果最该先看的期限掉到列表中间。
     if kind in ("已完成", "时限"):
         return kind
@@ -400,7 +407,7 @@ def _clean_label(label: str) -> str:
 
 # ── 事项指纹：跨日重复合并（2026-10-19 迭代 R2）────────────────────────
 # 新格式提要里，同一事项每天重写一遍（措辞不同、信息增量），长度也远大于旧格式：
-# 「客户单位 12 份调查令催办」在 10-13/10-15/10-16/10-17 各一条，逐字相似度低于
+# 「批量调查令催办」在 10-13/10-15/10-16/10-17 各一条，逐字相似度低于
 # MATCH_RATIO（0.80）而无法去重——看板因此堆成 58 条，其中 40 余条是同一批事项的
 # 每日快照。做法：取开头加粗标题（或缺省的首个分句）作**事项指纹**，按指纹合并为
 # 一条（保留最新日期的表述，回填最早出现日与出现天数）。
@@ -449,7 +456,7 @@ def _fp_similar(a: str, b: str) -> bool:
 # ── 主体（案件/工作线）归并 ────────────────────────────────────────────
 # 提要里同一件事常常并存多条：同一份提要内部重复表述、跨日换了措辞、还有一条
 # 「汇总条目」把十几项串成一句（而每项另有专条）。实测 60 条里 11 条是客户单位、
-# 4 条客户单位调查令、4 条续封、2 条客户单位开庭日几乎同文——用户看到的就是「乱」。
+# 4 条调查令、4 条续封、2 条开庭日几乎同文——用户看到的就是「乱」。
 # 做法：①先按主体（案件名）归组；②同主体内用保守判据把同一件事并成一条；
 # ③纯过程/自检残片不进列表。主体只认**台账案件列 + 固定工作线**，不从正文自动
 # 抽词——实测自动抽词会产出「日唯一的」「本窗口办」这类残片，把「文件夹整理」
@@ -525,7 +532,7 @@ def _subject_vocab() -> list[str]:
 def _subject_of(text: str) -> str:
     """条目所属主体；**标题优先**，认不出再看正文开头。
 
-    实测在全文里找主体词会错归：「客户单位两案意见书」正文里提了一句「客户单位 12 份调查令」
+    实测在全文里找主体词会错归：「两案意见书」正文里提了一句「批量调查令」
     就被归进客户单位组。作者点名的案件在标题里，正文提到别的案件不等于属于它。
     2026-11-04：标题没点名时（「11-11 双庭」「结果未回」）只看正文前 80 字，
     且要求命中词至少 3 字——否则「邮件」「记忆」这类两字工作线会把整段吞进来。
@@ -537,7 +544,7 @@ def _subject_of(text: str) -> str:
         if v in head:
             return v
     # 「客户单位案：目录证据材料补齐了…」——作者在标题里点名了案件，取「案」前那一段。
-    # 只在「案」后紧跟冒号/逗号时采用，避免把「客户单位两案意见书」切成「客户单位两」。
+    # 只在「案」后紧跟冒号/逗号时采用，避免把「两案意见书」切成「客户单位两」。
     m2 = re.match(r"^([\u4e00-\u9fa5·]{2,5})案[：:，,]", head)
     if m2 and m2.group(1) not in GENERIC_HEADS:
         return m2.group(1)
@@ -1037,7 +1044,7 @@ def _matter_key(text: str) -> str:
     """「主体|事项词」键：同主体同类事项的稳定标识。
 
     提要对同一件事每天换措辞，整段相似度只有 0.2–0.4（实测 61 条对 69 条已完成记录，
-    0.6 阈值只命中 1 条），指纹也常因标题改写而落空。勾选过「客户单位 12 份调查令催办」后，
+    0.6 阈值只命中 1 条），指纹也常因标题改写而落空。勾选过「批量调查令催办」后，
     次日的「客户单位调查令回复期」应视为同一件事——两者主体与事项词相同。
     认不出主体或事项词时返回空串，不做判定。
     """
@@ -1068,7 +1075,7 @@ def _find_record_full(nk: str, text: str, records: list, rid: str = ""):
     fp = _fingerprint(text)
     if fp:
         # 先找指纹**完全相同**的（同一事项只换了标点/日期表述），再退到相似判据。
-        # 顺序反过来会先撞上语义无关的旧记录：实测「客户单位 12 份调查令回复期」被匹配到
+        # 顺序反过来会先撞上语义无关的旧记录：实测「批量调查令回复期」被匹配到
         # 「三件对外文书收口…」，于是"已办过"的判定与后续"有没有新事实"全部比错对象。
         for rec in records:
             if _fingerprint(str(rec.get("text") or "")) == fp:
@@ -1090,7 +1097,29 @@ def _find_record_full(nk: str, text: str, records: list, rid: str = ""):
 
 
 def _similar(a: str, b: str) -> bool:
-    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= MATCH_RATIO
+    # 先做两道 O(n) 上界判断，再决定是否构造 SequenceMatcher：ratio() 的分子
+    # 不会超过两串字符多重集合的交集。原实现对 4.9 万对文本一律构造实例，
+    # 仅 quick_ratio/__chain_b 就占了重建耗时的 83%（实测 13.5s → 0.8s）。
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if not la or not lb:
+        return False
+    total = la + lb
+    if 2.0 * min(la, lb) / total < MATCH_RATIO:
+        return False
+    ca, cb = _char_counts(a), _char_counts(b)
+    small, big = (ca, cb) if len(ca) <= len(cb) else (cb, ca)
+    matched = sum(min(n, big.get(ch, 0)) for ch, n in small.items())
+    if 2.0 * matched / total < MATCH_RATIO:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= MATCH_RATIO
+
+
+@lru_cache(maxsize=512)
+def _char_counts(text: str) -> Counter:
+    """单条文本的字符多重集合；同一批条目每轮被比对上万次，缓存后只算一次。"""
+    return Counter(text)
 
 
 def _short_id(nk: str) -> str:
@@ -1387,12 +1416,27 @@ def _stale_days(latest_date: str, today) -> int | None:
 
 def cached_payload(force: bool = False) -> dict:
     """TTL 缓存版 build_payload（R7）；force=True 时强制重建。"""
-    now = time.time()
-    if force or _PAYLOAD_CACHE["data"] is None or now - float(_PAYLOAD_CACHE["at"]) > _PAYLOAD_TTL:
+    cached = _fresh_payload()
+    if not force and cached is not None:
+        return cached
+    with _PAYLOAD_REBUILD_LOCK:
+        # 等锁期间可能已有别的线程重建完成，再判一次，避免重复重建。
+        cached = _fresh_payload()
+        if not force and cached is not None:
+            return cached
         data = build_payload()
         _PAYLOAD_CACHE["data"] = data
-        _PAYLOAD_CACHE["at"] = now
-    return _PAYLOAD_CACHE["data"]
+        _PAYLOAD_CACHE["at"] = time.time()
+        return data
+
+
+def _fresh_payload() -> dict | None:
+    data = _PAYLOAD_CACHE["data"]
+    if data is None:
+        return None
+    if time.time() - float(_PAYLOAD_CACHE["at"]) > _PAYLOAD_TTL:
+        return None
+    return data
 
 
 class ActionBody(BaseModel):
@@ -1467,8 +1511,10 @@ def set_action(body) -> dict:
 
 @router.get("/items")
 async def items(refresh: bool = False) -> dict:
+    # 同步重建（现约 1s，此前 13.5s）必须离开事件循环，否则 /api/status、WebSocket
+    # 全部停摆，桌面端会判后端失联并重连（2026-12-04 实测）。
     try:
-        return cached_payload(force=bool(refresh))
+        return await asyncio.to_thread(cached_payload, bool(refresh))
     except Exception as exc:  # never 500 the pane
         return {"pending": [], "done": [], "deleted": [], "days": [], "error": str(exc)}
 
@@ -1480,7 +1526,10 @@ async def action(body: ActionBody) -> dict:
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     if isinstance(result, dict) and result.get("ok"):
-        _PAYLOAD_CACHE["data"] = None     # 写成功：让下一次读取重建（R7）
+        # 写成功：让下一次读取重建（R7）。持锁失效，避免正在进行中的重建把旧数据写回。
+        with _PAYLOAD_REBUILD_LOCK:
+            _PAYLOAD_CACHE["data"] = None
+            _PAYLOAD_CACHE["at"] = 0.0
     return result
 
 

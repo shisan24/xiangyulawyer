@@ -1,6 +1,6 @@
 ---
 name: case-ledger-reconciliation
-description: 两表按案号/编号勾兑核对（台账、扣卷明细）。
+description: 案件台账勾兑核对，或按承办人检索案件清单。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # case-ledger-reconciliation
 
-**适用场景**：两表按案号/编号勾兑核对（台账、扣卷明细）。
+**适用场景**：案件台账勾兑核对，或按承办人检索案件清单。
 
 ## 核心原则
 1. **先判清两表的性质和口径，再开始比对**。多数情况下 A 表是子集（如只含已扣某项费用的案件），B 表是全集。B 表里出现、A 表里没有，只说明该表未体现该笔扣款，不等于漏扣。不要用“差异数”直接下“漏扣/漏登”结论。
@@ -32,7 +32,7 @@ source: https://github.com/shisan24/xiangyulawyer
 真正值得跟进的是“已结案但无扣费记录”这一类；而结案状态为空的多为早年其他部门历史项目，要写明未出现属正常，避免制造假风险。
 
 ## 工具与坑
-- `.xls` 为 OLE2 复合文档用 xlrd；`.xlsx` 用 openpyxl；先用文件头判断真实格式，不凭扩展名。
+- `.xls` 为 OLE2 复合文档用 xlrd（无 xlrd 时 soffice 转 xlsx 再读，见 references）；`.xlsx` 用 openpyxl；先用文件头判断真实格式，不凭扩展名。
 - 工作表日期单元格读出来是 Excel 序列号，必须换算成日期再写入结果。
 
 ## 质量闸门
@@ -41,3 +41,4 @@ source: https://github.com/shisan24/xiangyulawyer
 - [ ] 重复扣款表述为“需核对”，未下多扣结论
 - [ ] 汇总页写明方法、注意事项、核对日期
 - [ ] 保存后已重新载入核对工作表与行数
+- [ ] 单表检索已核对主表与全部分表，命中项无遗漏、无未归类漏项

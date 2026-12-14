@@ -21,7 +21,7 @@ sys.path.insert(0, r"[本地路径]")
 # 必须在导入前设置：_GIT_TIMEOUT 在 import 时求值（clamp 10..60）。
 os.environ["HERMES_CHECKPOINT_TIMEOUT"] = "60"
 
-from tools.checkpoint_maintenance import prune_checkpoints
+from agent.checkpoints.maintenance import prune_checkpoints
 
 WAIT_ROUNDS = 8        # 最多等 8 轮
 WAIT_SECONDS = 60      # 每轮间隔 60 秒 ⇒ 最长等 8 分钟

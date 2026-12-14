@@ -98,6 +98,8 @@ def response_blocked(response):
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/本机地址 Safari/537.36")
 
+EMPTY_BODY_MIN = 1024   # 20261127：搜索页响应体低于此字节数视为空页
+EMPTY_FAILFAST = 3     # 连续 N 个词空页即停，不再把 20 个词全打一遍
 OUT_DIR = r"[本地路径]"
 CACHE_DIR = os.path.join(OUT_DIR, "候选")
 
@@ -355,6 +357,8 @@ def main():
     s = session()
     seen, items, stats = set(history), [], []
     blocked_hit = False
+    empty_hit = False
+    empty_streak = 0
 
     for group, q in QUERIES:
         try:
@@ -366,6 +370,18 @@ def main():
             stats.append((q, 0, "blocked")); blocked_hit = True; break
         if not 200 <= r.status_code < 300:
             stats.append((q, 0, f"HTTP {r.status_code}")); continue
+        # 20261127：200 + 空响应体/无结果块是另一种拦截（软拦截），
+        # 原判据只认验证码页，会把这种失败记成 ok=0，误报“今日无新增”。
+        body_bytes = len(r.content or b"")
+        if body_bytes < EMPTY_BODY_MIN or "txt-box" not in r.text:
+            stats.append((q, 0, f"empty_page:{body_bytes}B"))
+            empty_hit = True; empty_streak += 1
+            if empty_streak >= EMPTY_FAILFAST:
+                print(f"[公众号采集] 连续 {empty_streak} 个词返回空响应体，"
+                      f"疑似软拦截，本轮停止后续请求。")
+                break
+            time.sleep(random.uniform(2.0, 3.5)); continue
+        empty_streak = 0
         got = parse(r.text)
         n = 0
         for it in got:
@@ -383,7 +399,7 @@ def main():
     items.sort(key=lambda x: -x["ts"])
 
     fetched = 0
-    blocked_failfast = blocked_hit
+    blocked_failfast = blocked_hit or empty_hit
     for it in sorted(items,key=fetch_priority):
         if blocked_failfast:
             it.update(real_url="", body="", note="blocked（已见验证码/限流，后续未请求）")
@@ -445,7 +461,8 @@ def main():
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"date": day, "generated_at": now.isoformat(), "stats": stats,
-                           "blocked": blocked_hit, "window_days": WINDOW_DAYS, "items": merged}, f, ensure_ascii=False, indent=1)
+                           "blocked": blocked_hit, "empty_page": empty_hit,
+                           "window_days": WINDOW_DAYS, "items": merged}, f, ensure_ascii=False, indent=1)
                 f.flush(); os.fsync(f.fileno())
             os.replace(temporary, data_path)
         finally:
@@ -453,7 +470,8 @@ def main():
 
     body_ok = sum(1 for i in items if i.get("body"))
     print(f"[公众号采集] {day} 窗口{WINDOW_DAYS}天 新候选{len(items)}篇（已排除近{DEDUP_DAYS}天重复）"
-          f" 抓正文{body_ok}篇; blocked={blocked_hit}; failfast={blocked_failfast}")
+          f" 抓正文{body_ok}篇; blocked={blocked_hit}; empty_page={empty_hit}; "
+          f"failfast={blocked_failfast}")
     print(f"数据文件: {data_path}")
     print("各词命中: " + "; ".join(f"{q}={n}{'' if st == 'ok' else '(' + st + ')'}" for q, n, st in stats))
     print("-" * 60)

@@ -91,7 +91,7 @@ def load_limits():
 
 LIMITS = load_limits()
 RATIO = 0.85
-DAY_WINDOW = (8, 22)          # 北京时间 08:00–22:00 才唤醒模型
+DAY_WINDOW = (0, 24)          # 全天可唤醒（2026-11-27 用户定：夜里是干活黄金时间，原 08:00–22:00 门禁关闭）
 WAKE_RETRY_AFTER = 1800       # 请求后 30 分钟未见完成回执，允许再次唤醒
 MAX_WAKES_PER_DAY = 4         # 同一问题指纹每日最多唤醒次数
 OK_RESULTS = {"ok", "registered", "pass", "healthy", ""}

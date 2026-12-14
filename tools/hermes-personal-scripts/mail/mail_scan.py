@@ -252,7 +252,13 @@ def _scan(folder: str, since_hours: int, use_state: bool, limit: int,
             entry["last_delivered_uid"] = last_uid
             entry["last_delivered_at"] = entry.get("last_run")
         delivered_uid = int(entry.get("last_delivered_uid", last_uid)) if use_state else 0
-        prev_pending = [x for x in entry.get("pending", []) if int(x.get("uid", 0)) > delivered_uid] if use_state else []
+        # 状态文件曾被手工写入 pending: 0（int），使列表推导抛 TypeError；
+        # 这里对非列表值容错，避免整轮巡检因历史状态损坏而中断（2026-12-01）。
+        _raw_pending = entry.get("pending", []) if use_state else []
+        if not isinstance(_raw_pending, list):
+            _raw_pending = []
+        prev_pending = [x for x in _raw_pending
+                        if isinstance(x, dict) and int(x.get("uid", 0) or 0) > delivered_uid] if use_state else []
         deferred = list(entry.get("deferred", [])) if use_state else []
 
         if last_uid:

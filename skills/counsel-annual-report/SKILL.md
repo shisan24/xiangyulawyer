@@ -1,6 +1,6 @@
 ---
 name: counsel-annual-report
-description: 常法服务期验收材料与主体归属校对：验收单字段、期间与金额核期、主体切分；年度报告编制走 retainer-annual-report。
+description: 常法服务期验收：验收单/成果确认表、期间与金额核期、主体校对。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # counsel-annual-report
 
-**适用场景**：常法服务期验收材料与主体归属校对：验收单字段、期间与金额核期、主体切分；年度报告编制走 retainer-annual-report。
+**适用场景**：常法服务期验收：验收单/成果确认表、期间与金额核期、主体校对。
 
 ## When to Use
 - 季度/年度成果清单、服务成果确认表等付款配套材料的编制与核对。
@@ -29,3 +29,6 @@ source: https://github.com/shisan24/xiangyulawyer
 
 ## 六、坑
 - 数字不收敛就停下查因：同一底稿多次重建条数不一致时，先做集合比对定位差异（常见原因：漏并补充清单、过滤条件前后不一致），再交付。
+
+## 七、服务期验收材料（验收单＋服务期报告）
+- **《项目验收单》**（文旅系／集团采购口径）：项目名称／合同金额／工期／验收内容／验收结果／甲乙双方签章栏／备注三条。

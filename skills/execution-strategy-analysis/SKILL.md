@@ -1,6 +1,6 @@
 ---
 name: execution-strategy-analysis
-description: Post-judgment enforcement strategy for stalled cases.
+description: 执行策略分析：终本后突破、财产线索、恢复执行与施压路径。触发：执行推不动、终本、执行策略。
 version: 1.0.0
 author: xiangyulawyer
 source: https://github.com/shisan24/xiangyulawyer
@@ -10,7 +10,7 @@ source: https://github.com/shisan24/xiangyulawyer
 
 # execution-strategy-analysis
 
-**适用场景**：Post-judgment enforcement strategy for stalled cases.
+**适用场景**：执行策略分析：终本后突破、财产线索、恢复执行与施压路径。触发：执行推不动、终本、执行策略。
 
 ## 项目历史追溯
 1. 联系管理人查询资产负债清单——房产地址、评估价值、查封顺位均在清单中

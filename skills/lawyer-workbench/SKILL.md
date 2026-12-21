@@ -25,6 +25,7 @@ source: https://github.com/shisan24/xiangyulawyer
 | 对外公文、商务函件（请示/报告/函/催告/整改/解除通知）审查修订 | `government-filing-review` |
 | 合同变更、置换协议审查，盖章版核对 | `legal-agreement-amendment-review` |
 | 刑事资金材料、关联民事案件审查 | `criminal-funds-document-review` |
+| 把法律工作流做成 WorkBuddy 付费技能/专家团（选题、包结构、示例、自检、上架） | `workbuddy-legal-skill-productization` |
 周期性工作总结（「总结上周工作，合同和法律意见，时间、内容、公司全称」一类）不走上表，直接走 `time-bounded-work-summary`：按交付时间成表、公司全称回原文核、结尾列未决事项；同一报告的上一期先找回来，照它的章节与栏目出下一期，不重设版式。
 
 ## 深度与四种视角

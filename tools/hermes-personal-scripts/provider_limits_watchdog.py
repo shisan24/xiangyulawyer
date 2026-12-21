@@ -5,7 +5,7 @@
   · 有新告警 / 级别升级 / 冷却期满  → 打印提醒（stdout 直接投递）
   · 全部正常                        → 不输出（静默，不产生任何消息）
   · 之前的告警消失                  → 打印一条「已恢复」
-  · --daily                         → 无论有无告警都打印一份额度日报
+  · --daily                         → 无论有无告警都打印一份额度日报（含本轮新告警）
   · --force                         → 忽略冷却，立即重发全部当前告警
 
 排程（hermes cron create --no-agent --script provider_limits_watchdog.py）：
@@ -141,7 +141,6 @@ def main() -> int:
         api = _load_plugin()
         config = api._config()
         cooldown_hours = float(override if override is not None else (config.get("cooldown_hours") or 12.0))
-        observed_at = datetime.now(timezone.utc)
         data = api._cached_overview(force=True)
     except Exception as exc:
         print(f"额度看门狗运行失败：{type(exc).__name__}: {exc}")
@@ -152,12 +151,16 @@ def main() -> int:
         return 2
     alerts = data["alerts"]
 
-    if _parse(data.get("fetched_at")) is None or any(
+    fetched_at = _parse(data.get("fetched_at"))
+    if fetched_at is None or any(
         not isinstance(alert, dict) or not isinstance(alert.get("id"), str)
         for alert in alerts
     ):
         print("额度检查未完成：观测时间或告警标识无效")
         return 2
+    # 观测时间取上游报文里的 fetched_at，不取本机运行时钟：旧缓存/旧概览的 fetched_at
+    # 早于 state.observed_at 时会被下面的逆序保护拦下，不会当作新观测触发告警或恢复。
+    observed_at = fetched_at
 
     for attempt in range(2):
         try:
@@ -212,13 +215,21 @@ def _apply_observation(data, observed_at, daily, force, cooldown_hours, preview)
     ]
 
     output: list[str] = []
+    notify = fresh + escalated
     if daily:
         output.extend(_digest(data))
+        # 日报同样要送出本轮新告警：若只在看门狗模式输出、却在日报里写入 notified_at，
+        # 08:00 日报会吞掉当天首次出现的告警，08:04 看门狗又因冷却静默。
+        if notify:
+            output.append("")
+            output.append(f"新告警（{len(notify)} 条）")
+            output.extend(_alert_line(a) for a in notify[:8])
+            if len(notify) > 8:
+                output.append(f"- 另有 {len(notify) - 8} 条，见桌面右侧「额度与余额」面板")
         if recovered:
             output.append("")
             output.append("已恢复：" + "；".join(f"{r['provider']} {r['title']}" for r in recovered))
     else:
-        notify = fresh + escalated
         if notify:
             output.append(f"额度提醒（{len(notify)} 条）")
             output.extend(_alert_line(a) for a in notify[:8])

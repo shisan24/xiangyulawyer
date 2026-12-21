@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -190,7 +191,11 @@ def persistent_work_brief(path=ITEMS_FILE):
     if not rows:return '逐件状态库无在册未决事项；不代表未覆盖会话或案卷也无事项。'
     lines=['仍未决事项（本轮未出现不表示完成，日期冲突未解决前持续保留）：']
     for x in rows:
-        lines.append(f"- [{x.get('status')}] {x.get('title')}；{x.get('next_step','按来源接续，不自动推算或结清')}（事项ID={x['id']}）")
+        tags=[f"事项ID={x['id']}"]
+        if x.get('case_id'):tags.append(f"案={x['case_id']}")
+        if x.get('item_key'):tags.append(f"事项={x['item_key']}")
+        if x.get('evidence_version'):tags.append(f"证据版={x['evidence_version']}")
+        lines.append(f"- [{x.get('status')}] {x.get('title')}；{x.get('next_step','按来源接续，不自动推算或结清')}（{'；'.join(tags)}）")
     return '\n'.join(lines)
 
 
@@ -208,10 +213,11 @@ def todo_report(path,deadline_path=None):
         blocks.append(f'待办格式待核对：存在非列表内容，未将其自动判定为已完成。来源：{path}')
     return '\n\n'.join(blocks)
 
-def changed_report(report,state_path,*,daily=False,today=None):
+def changed_report(report,state_path,*,daily=False,today=None,hash_text=None):
     state_path=Path(state_path)
     day=(today or datetime.now(TZ).date()).isoformat()
-    digest=hashlib.sha256(report.encode('utf-8')).hexdigest()
+    basis=report if hash_text is None else hash_text
+    digest=hashlib.sha256(basis.encode('utf-8')).hexdigest()
     previous={}
     if state_path.exists(): previous=json.loads(read(state_path))
     should_send=bool(report) and (digest!=previous.get('hash') or daily and day!=previous.get('day'))
@@ -233,12 +239,63 @@ def memory_health(home):
         if n>int(limit*.85): issues.append(f'{name}为{n}字符，配置额度{limit}；仅报告，不删减或改写。')
     return '\n'.join(issues)
 
-def session_health(home):
+def _size(n):
+    """给小体量留精度：≥1MB 记一位小数 MB，≥1KB 记一位小数 KB，再小记字节。"""
+    n = float(n or 0)
+    if n >= 1048576:
+        return f'{n / 1048576:.1f}MB'
+    if n >= 1024:
+        return f'{n / 1024:.1f}KB'
+    return f'{int(n)}B'
+
+
+J29_JOB_ID = 'a949eb3d67cd'          # 每月快照备份（20:25 跑，J30 20:40 依赖它先完成）
+J29_SNAPSHOT_DIR = '[本地路径]'
+WAL_NOTE_BYTES = 64 * 1024 * 1024     # WAL 达 64MB 就在正文点明（只报告，不 checkpoint/VACUUM）
+
+
+def j29_snapshot_day(day, snapshot_dir=None):
+    """J29 当日完成证据：[本地路径] 且是完整可读 zip。
+
+    文件名日期即 J29 运行日；zip 写完才有 MANIFEST.txt，正在写/半截文件读不了中央目录，
+    均视为未完成。不读 executions.db（滚动保留约 4 天，月度任务早被滚掉）。
+    """
+    directory = Path(snapshot_dir or os.environ.get('HERMES_SNAPSHOT_DIR') or J29_SNAPSHOT_DIR)
+    for path in sorted(directory.glob(f'hermes-snapshot-{day:%Y%m%d}*.zip')):
+        try:
+            with zipfile.ZipFile(path) as zf:
+                if 'MANIFEST.txt' in zf.namelist():
+                    return path
+        except (OSError, zipfile.BadZipFile):
+            continue
+    return None
+
+
+def session_health(home, *, today=None, snapshot_dir=None):
+    day = today or datetime.now(TZ).date()
+    directory = Path(snapshot_dir or os.environ.get('HERMES_SNAPSHOT_DIR') or J29_SNAPSHOT_DIR)
+    snapshot = j29_snapshot_day(day, directory)
+    if snapshot is None:
+        # J29 未完成/未核到 → 本次延后：不跑计数、不写检查结论，也不声称已检查。
+        return (f'本月会话存储只读检查延后：J29 每月快照备份（{J29_JOB_ID}）在 {day.isoformat()} 的完整快照未见'
+                f'（应位于 {directory}/hermes-snapshot-{day:%Y%m%d}*.zip），本次未执行会话计数，不声称检查完成；'
+                f'待 J29 完成后重跑本项。')
     path=home/'state.db'
     if not path.exists(): raise FileNotFoundError(path)
     with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=5) as conn:
         total,old=conn.execute('SELECT COUNT(*), SUM(CASE WHEN last_ts < ? THEN 1 ELSE 0 END) FROM (SELECT MAX(timestamp) AS last_ts FROM messages GROUP BY session_id)',(time.time()-90*86400,)).fetchone()
-    return f'会话存储只读检查：{total}个有消息的会话，{old or 0}个超过90天未活跃。未删除会话，未执行VACUUM。文件大小{path.stat().st_size//1048576}MB。'
+        journal=(conn.execute('PRAGMA journal_mode').fetchone() or ['未知'])[0]
+    wal=path.with_name(path.name+'-wal')
+    db_bytes=path.stat().st_size
+    wal_bytes=wal.stat().st_size if wal.exists() else 0
+    all_bytes=db_bytes+wal_bytes
+    share=(wal_bytes/all_bytes*100) if all_bytes else 0.0
+    note=''
+    if wal_bytes>=WAL_NOTE_BYTES:note=f'；WAL 已达 {_size(wal_bytes)}（≥64MB），仅报告，未 checkpoint、未 VACUUM'
+    return (f'会话存储只读检查：{total}个有消息的会话，{old or 0}个超过90天未活跃。未删除会话，未执行VACUUM。'
+            f'文件大小 state.db {_size(db_bytes)} + state.db-wal {_size(wal_bytes)}'
+            f'（占{share:.1f}%，合计{_size(all_bytes)}）；journal_mode={journal}{note}。'
+            f'J29 当日快照已见：{snapshot.name}。')
 
 def _embedded_plugin_source(directory, skills_root):
     """Return traceable host/container evidence for one exact embedded root.
@@ -290,10 +347,16 @@ def skills_health(home):
 
 def file_changes(roots,days=7,max_depth=12):
     cutoff=time.time()-days*86400
-    items=[]; issues=[]; seen=set()
+    items=[]; issues=[]; seen=set(); root_rows=[]
     for raw in roots:
         base=Path(raw)
-        if not base.is_dir(): issues.append(f'目录不可用：{base}'); continue
+        start=len(issues)
+        if not base.is_dir():
+            issues.append(f'目录不可用：{base}')
+            root_rows.append({'root':str(raw),'status':'unavailable','files':0,'issues':1,
+                              'depth_limited':0,'unreadable':1})
+            continue
+        added=0
         def onerror(e): issues.append(f'未能扫描：{e.filename}（{type(e).__name__}）')
         for directory,dirs,files in os.walk(base,onerror=onerror,followlinks=False):
             depth=len(Path(directory).relative_to(base).parts)
@@ -316,9 +379,17 @@ def file_changes(roots,days=7,max_depth=12):
                     stamp=p.stat().st_mtime
                 except OSError as e: issues.append(f'无法读取元数据：{p}（{type(e).__name__}）'); continue
                 if stamp<cutoff or str(p) in seen: continue
-                seen.add(str(p));items.append({'path':str(p),'modified_at':datetime.fromtimestamp(stamp,TZ).isoformat()})
-    items.sort(key=lambda x:x['modified_at'],reverse=True)
-    return {'scope':'文件修改记录，不代表已完成法律工作','days':days,'files':items,'coverage_issues':issues}
+                seen.add(str(p));items.append({'path':str(p),'modified_at':datetime.fromtimestamp(stamp,TZ).isoformat()});added+=1
+        root_issues=issues[start:]
+        root_rows.append({
+            'root':str(raw),'status':'ok' if not root_issues else 'partial',
+            'files':added,'issues':len(root_issues),
+            'depth_limited':sum(1 for x in root_issues if x.startswith('深度上限，未扫描更深目录：')),
+            'unreadable':sum(1 for x in root_issues if x.startswith(('未能扫描：','无法读取元数据：'))),
+        })
+    items.sort(key=lambda x:(x['modified_at'],x['path']),reverse=True)
+    return {'scope':'文件修改记录，不代表已完成法律工作','days':days,'files':items,
+            'coverage_issues':issues,'roots':root_rows}
 
 def run_legacy(home,script):
     path=(home/'scripts'/script).resolve()
@@ -333,10 +404,32 @@ def changes_summary(report,inventory):
     for item in report['files'][:15]:
         lines.append(f'- {item["modified_at"][:16]}  {item["path"]}')
     if len(report['files'])>15:lines.append(f'其余{len(report["files"])-15}份见完整索引。')
+    roots=report.get('roots') or []
+    if roots:
+        lines.append('按根覆盖：')
+        for r in roots:
+            root=str(r.get('root') or '')
+            files_n=int(r.get('files') or 0)
+            issues_n=int(r.get('issues') or 0)
+            depth_n=int(r.get('depth_limited') or 0)
+            unread_n=int(r.get('unreadable') or 0)
+            if str(r.get('status') or '')=='unavailable':
+                detail='目录不可用'
+            elif issues_n:
+                bits=[]
+                if depth_n:bits.append(f'深度上限{depth_n}处')
+                if unread_n:bits.append(f'权限/读取失败{unread_n}处')
+                other=issues_n-depth_n-unread_n
+                if other>0:bits.append(f'其他{other}处')
+                detail='部分覆盖：'+('，'.join(bits) if bits else f'{issues_n}处未覆盖')
+            else:
+                detail='已覆盖'
+            lines.append(f'- {root}：文件{files_n}份，问题{issues_n}处（{detail}）')
     if report['coverage_issues']:
         lines.append(f'有{len(report["coverage_issues"])}处因权限、路径或深度限制未覆盖，本次不是全目录扫描。')
         lines.extend('- '+x for x in report['coverage_issues'][:3])
-    lines.append(f'完整索引：{inventory}')
+    if inventory is not None:
+        lines.append(f'完整索引：{inventory}')
     return '\n'.join(lines)
 
 def main(argv=None):
@@ -378,7 +471,8 @@ def main(argv=None):
                          'total_changed_files':len(report['files']),'coverage_issue_count':len(report['coverage_issues']),
                          'complete_inventory':str(inventory)}
                 print(json.dumps({'wakeAgent':True,'data':bounded},ensure_ascii=False));return 0
-            emitted=changed_report(changes_summary(report,inventory),state_path)
+            emitted=changed_report(changes_summary(report,inventory),state_path,
+                                   hash_text=changes_summary(report,None))
             print(emitted);return 0
         report=actions[args.mode]()
         if report==SILENT:report=''

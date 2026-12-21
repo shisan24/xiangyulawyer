@@ -42,11 +42,12 @@ def write_active_view(data, *, keep_days=30):
         if st in ('completed','cancelled'):
             ts=str(it.get('completed_at') or it.get('updated_at') or '')
             if ts and ts<cutoff:continue
-        row={x:it.get(x) for x in ('id','title','status','next_step','updated_at','completed_at') if it.get(x) is not None}
+        row={x:it.get(x) for x in ('id','title','status','next_step','updated_at','completed_at',
+                                   'case_id','item_key','evidence_version') if it.get(x) is not None}
         out[k]=row
     doc={'schema':'cron-work-items-active/v1','revision':data.get('revision'),
          'items':out,'updated_at':stamp(),
-         'note':'提要读取用的精简视图：只含未结与近 30 天已结，不含 history/evidence；完整状态见 work-items.json'}
+         'note':'提要读取用的精简视图：只含未结与近 30 天已结，不含 history/evidence；case_id=案、item_key=事项、evidence_version=证据版；完整状态见 work-items.json'}
     atomic_json(ACTIVE_FILE,doc)
     return len(out)
 
@@ -182,6 +183,40 @@ def load_items(path=ITEMS_FILE):
     return data
 
 
+def _evidence_version(evidence):
+    """证据版：按已校验证据的内容（来源位置＋引文＋源摘要）算稳定短哈希。
+
+    同一组证据重报得同一版本；换了引文/来源/源文件字节（source_sha256 变化）版本即变。
+    调用方不必自填，由 merge 计算并写回，便于追溯某次结清所依据的是哪一版证据。
+    """
+    basis = [{k: e.get(k) for k in ('type', 'path', 'session_id', 'message_id', 'quote', 'source_sha256')}
+             for e in evidence]
+    payload = json.dumps(basis, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+
+
+def _structure(item, existing):
+    """案（case_id）/ 事项（item_key）结构字段。
+
+    新事项须能从 ``<案>:<事项>`` 形式的 id 拆出，或显式给 ``case_id``（案/客户名，
+    同期限台账写法）；存量无冒号旧 ID（如 ``mail-347-…``）已在 state 中的原样续报不阻断，
+    仅记 ``item_key=id``，补 ``case_id`` 后升级。新 ID 缺案名直接拒绝，避免再造自由字符串。
+    """
+    ident = str(item['id']).strip()
+    prefix, sep, suffix = ident.partition(':')
+    case_id = str(item.get('case_id') or '').strip()
+    item_key = str(item.get('item_key') or '').strip()
+    if sep and not case_id:
+        case_id = prefix.strip()
+    if not item_key:
+        item_key = suffix.strip() if sep else ident
+    if not case_id:
+        case_id = str(existing.get('case_id') or '').strip()
+    if not case_id and not existing:
+        raise ValueError('Work item needs case_id（案）: use id "<案>:<事项>" or an explicit case_id')
+    return case_id, item_key
+
+
 def merge_items(path, updates):
     if not isinstance(updates,list):raise ValueError('Updates must be a list; omitted items are retained')
     verified=[]
@@ -198,9 +233,13 @@ def merge_items(path, updates):
         data=load_items(path)
         for item in verified:
             previous=data['items'].get(item['id'],{})
+            case_id,item_key=_structure(item,previous)
+            evidence_version=_evidence_version(item['evidence'])
             history=list(previous.get('history',[]))
             if previous:history.append({k:v for k,v in previous.items() if k!='history'})
-            data['items'][item['id']]={**previous,**item,'history':history,'updated_at':stamp()}
+            data['items'][item['id']]={**previous,**item,'case_id':case_id,'item_key':item_key,
+                                       'evidence_version':evidence_version,
+                                       'history':history,'updated_at':stamp()}
         data['revision']=int(data.get('revision',0))+1;data['updated_at']=stamp()
         archive_closed(data)      # 已结超期移入 work-items-archive.json
         write_active_view(data)   # 同步更新提要读取用的精简视图

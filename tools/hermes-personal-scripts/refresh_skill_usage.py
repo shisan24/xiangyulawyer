@@ -88,6 +88,8 @@ def main() -> int:
         return 2
 
     texts = {}
+    raw_map = {}
+    had_crlf_map = {}
     names = set()
     archived = set()
     for p in TARGETS:
@@ -102,6 +104,8 @@ def main() -> int:
             print(f"[CRON_FAILURE] no table rows in {p}")
             return 2
         texts[p] = text
+        raw_map[p] = raw_bytes
+        had_crlf_map[p] = had_crlf
         for name, line in rows:
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             status = cells[2] if len(cells) > 2 else ""
@@ -138,7 +142,9 @@ def main() -> int:
                 continue
             raw = str(a.get("name") or a.get("skill") or "")
             key = str(b.get("call_id") or b.get("id") or f"{mid}:{idx}")
-            calls[key] = (raw, float(ts))
+            # 同一 call_id 重放时保留首次出现的时间戳，避免 last 日期被重放推迟
+            if key not in calls:
+                calls[key] = (raw, float(ts))
             if lo is None or ts < lo:
                 lo = ts
             if hi is None or ts > hi:
@@ -148,10 +154,15 @@ def main() -> int:
     cnt = collections.Counter()
     last: dict[str, str] = {}
     unmapped = collections.Counter()
+    archived_calls = collections.Counter()
     for raw, ts in calls.values():
         k = norm(raw, names)
         if not k:
-            unmapped[raw] += 1
+            ka = norm(raw, archived)
+            if ka:
+                archived_calls[ka] += 1
+            else:
+                unmapped[raw] += 1
             continue
         cnt[k] += 1
         d = dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
@@ -166,7 +177,11 @@ def main() -> int:
               + "，`state.db` 的 `skill_view`，按唯一 `call_id` 去重"
               + ("，排除本会话" if excl else "") + "；更早调用未计入。")
 
-    changed = 0
+    # 两阶段提交（同退同发）：
+    #   1) 所有需要改动的名录先写 .tmp-usage 并读回校验（字节一致），任一步失败 => 两份都不动
+    #   2) 全部 .tmp 就绪后才逐个 os.replace 原子替换；任一次替换失败 => 用本次备份回滚已替换文件
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    staged = []  # (p, bak, tmp, content, replaced)
     for p, text in texts.items():
         lines = text.splitlines()
         out = []
@@ -191,22 +206,66 @@ def main() -> int:
                 replaced += 1
             out.append(newline)
         new_norm = "\n".join(out) + "\n"
-        needs_eol_fix = had_crlf and bytes([13, 10]) not in raw_bytes
+        raw_bytes = raw_map[p]
+        needs_eol_fix = had_crlf_map[p] and bytes([13, 10]) not in raw_bytes
         if (new_norm == text and not needs_eol_fix) or args.dry_run:
             print(f"{p.name}: no change" if (new_norm == text and not needs_eol_fix) else f"{p.name}: would change")
             continue
-        bak = p.with_name(p.name + ".bak-usage-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
-        shutil.copy2(p, bak)
+        eol = "\r\n" if had_crlf_map[p] else "\n"
+        content = (eol.join(out) + eol).encode("utf-8")
+        bak = p.with_name(p.name + ".bak-usage-" + stamp)
         tmp = p.with_name(p.name + ".tmp-usage")
-        eol = "\r\n" if had_crlf else "\n"
-        tmp.write_text(eol.join(out) + eol, encoding="utf-8", newline="")
-        os.replace(tmp, p)
-        changed += 1
-        print(f"{p.name}: rows changed {replaced}, backup {bak.name}")
+        staged.append((p, bak, tmp, content, replaced))
+
+    # 阶段 1：写备份 + 写临时文件 + 读回校验（尚未碰正式文件）
+    for p, bak, tmp, content, replaced in staged:
+        try:
+            if not bak.exists():
+                shutil.copy2(p, bak)
+            with open(tmp, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            if tmp.read_bytes() != content:
+                raise IOError("temporary file read-back mismatch")
+        except Exception as e:
+            for _, _, t, _, _ in staged:
+                try:
+                    t.unlink()
+                except OSError:
+                    pass
+            print(f"[CRON_FAILURE] staging {p.name} failed: {e}; no registry file was replaced")
+            return 1
+
+    # 阶段 2：全部临时文件就绪后原子替换；任一失败立即回滚已替换的文件
+    changed = 0
+    replaced_so_far = []  # (p, bak)
+    try:
+        for p, bak, tmp, content, replaced in staged:
+            os.replace(tmp, p)
+            replaced_so_far.append((p, bak))
+            if p.read_bytes() != content:
+                raise IOError(f"post-replace verification failed for {p.name}")
+            changed += 1
+            print(f"{p.name}: rows changed {replaced}, backup {bak.name}")
+    except Exception as e:
+        print(f"[CRON_FAILURE] replace failed: {e}; rolling back {len(replaced_so_far)} replaced file(s)")
+        for rp, rbak in reversed(replaced_so_far):
+            try:
+                shutil.copy2(rbak, rp)
+            except Exception as e2:
+                print(f"[CRON_FAILURE] rollback failed for {rp}: {e2}")
+        for _, _, t, _, _ in staged:
+            try:
+                t.unlink()
+            except OSError:
+                pass
+        return 1
 
     print(f"calls={len(calls)} mapped={sum(cnt.values())} skills={len(cnt)} "
           f"zero={sum(1 for n in names if cnt.get(n, 0) == 0)} range={rng} "
-          f"files_updated={changed} unmapped={sum(unmapped.values())}")
+          f"files_updated={changed} unmapped={sum(unmapped.values())} "
+          f"archived_calls={sum(archived_calls.values())}")
     if unmapped:
         for raw, n in unmapped.most_common(10):
             print(f"  unmapped: {raw!r} x{n}")

@@ -9,7 +9,7 @@
 关键词表可改：见 QUERIES 与轮换池注释。实测有效词才留在表内。
 """
 import re, html, json, time, random, datetime, os, glob, hashlib, sys, tempfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 import requests
 from html.parser import HTMLParser
 
@@ -135,7 +135,7 @@ QUERIES = [
 MAX_ARTICLE_FETCH = 40     # 单日最多解析链接+抓正文篇数（新增法律/AI组后由28上调）
 ARTICLE_CHARS = 5000       # 每篇正文截断字数
 WINDOW_DAYS = 2            # 只保留最近 N 天
-DEDUP_DAYS = 7             # 与最近 N 天已采集标题去重
+DEDUP_DAYS = 7             # 与最近 N 天已采集的标题或链接去重
 
 
 def session():
@@ -317,8 +317,65 @@ def norm(t):
     return re.sub(r"[\s\u3000\.\,\，\。\?？\!\！\-—_:：;；\"'“”‘’\[\]【】\(\)（）\|、]+", "", t or "")[:60]
 
 
-def load_recent_titles(now, days):
-    seen = set()
+def link_key(raw):
+    """把链接归一成稳定的去重键（与标题键并列，标题改名也能认出同一篇）。
+
+    mp.weixin.qq.com：
+      /s/<id>                         → ``mp:s:<id>``（永久短链）
+      /s?__biz=…&mid=…&idx=…&sn=…     → ``mp:a:__biz|mid|idx|sn``（永久参数，忽略 chksm/scene 等噪声）
+      /s?src=11&timestamp&signature…  → ``mp:tmp:`` + 全部参数（临时签名链接，签名即唯一身份）
+    搜狗 ``/link?url=<token>``         → ``sogou:<token>``
+    其他链接                           → ``url:host+path+排序后的 query``（去 fragment）
+    """
+    if not raw:
+        return ''
+    text = str(raw).strip()
+    if text.startswith('//'):
+        text = 'https:' + text
+    elif text.startswith('/'):
+        text = 'https://weixin.sogou.com' + text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ''
+    host = (parts.hostname or '').lower()
+    path = parts.path or ''
+    query = parse_qs(parts.query, keep_blank_values=True)
+    pairs = sorted((k, v) for k, vs in query.items() for v in vs)
+    if host == 'mp.weixin.qq.com':
+        if path.startswith('/s/'):
+            ident = path.split('/s/', 1)[1].strip('/')
+            if ident:
+                return 'mp:s:' + ident
+        if path.rstrip('/') == '/s' or path.startswith('/s/'):
+            biz = (query.get('__biz') or [''])[0]
+            mid = (query.get('mid') or [''])[0]
+            idx = (query.get('idx') or [''])[0]
+            sn = (query.get('sn') or [''])[0]
+            if biz and (mid or sn):
+                return 'mp:a:' + '|'.join((biz, mid, idx, sn))
+            return 'mp:tmp:' + path + ('?' + urlencode(pairs) if pairs else '')
+        return 'mp:path:' + path
+    if host.endswith('sogou.com') and path.startswith('/link'):
+        token = (query.get('url') or [''])[0].strip()
+        if token:
+            return 'sogou:' + token
+    return 'url:' + host + path + ('?' + urlencode(pairs) if pairs else '')
+
+
+def item_link_keys(item):
+    """一条候选的全部链接键：real_url（原文）与 link（搜狗跳转）各算一个。"""
+    keys = set()
+    for field in ('real_url', 'link'):
+        key = link_key(item.get(field))
+        if key:
+            keys.add(key)
+    return keys
+
+
+def load_recent_keys(now, days):
+    """近 N 天候选里已采集的标题键与链接键（两套键各自排重）。"""
+    titles, links = set(), set()
     floor = (now - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
     for p in glob.glob(os.path.join(CACHE_DIR, "*.json")):
         try:
@@ -328,8 +385,14 @@ def load_recent_titles(now, days):
         if d.get("date", "") < floor:
             continue
         for it in d.get("items", []):
-            seen.add(norm(it.get("title", "")))
-    return seen
+            titles.add(norm(it.get("title", "")))
+            links.update(item_link_keys(it))
+    return titles, links
+
+
+def load_recent_titles(now, days):
+    """兼容既有调用：只要标题键。"""
+    return load_recent_keys(now, days)[0]
 
 
 def fetch_priority(item):
@@ -350,15 +413,18 @@ def main():
     if '--preview' in sys.argv or '--explain' in sys.argv:
         print(json.dumps({'mode':'read_only_explain','queries':QUERIES,'candidate_dir':CACHE_DIR,
                           'priority':'法律AI/法律/写作/AI','source_levels':['title_summary','body_fragment'],
+                          'dedup_keys':['normalized_title','link_key(real_url|link)'],
                           'network_called':False,'source_written':False},ensure_ascii=False));return
     now = datetime.datetime.now()
     cutoff = (now - datetime.timedelta(days=WINDOW_DAYS)).timestamp()
-    history = load_recent_titles(now, DEDUP_DAYS)
+    history, history_links = load_recent_keys(now, DEDUP_DAYS)
     s = session()
-    seen, items, stats = set(history), [], []
+    items, stats = [], []
+    seen, seen_links = set(history), set(history_links)
     blocked_hit = False
     empty_hit = False
     empty_streak = 0
+    link_dups = 0
 
     for group, q in QUERIES:
         try:
@@ -388,9 +454,14 @@ def main():
             if not it["ts"] or it["ts"] < cutoff or it["ts"] > now.timestamp():
                 continue
             key = norm(it["title"])
+            links = item_link_keys(it)
             if not key or len(key) < 6 or key in seen:
                 continue
-            seen.add(key)
+            # 标题没撞但链接撞上：不同标题指向同一篇，同样只留一条。
+            if links & seen_links:
+                link_dups += 1
+                continue
+            seen.add(key); seen_links.update(links)
             it["group"], it["query"] = group, q
             items.append(it); n += 1
         stats.append((q, n, "ok"))
@@ -437,6 +508,19 @@ def main():
             continue
         time.sleep(random.uniform(1.5, 2.8))
 
+    # 抓完正文拿到 real_url（原文链接）后再按链接键排一次：搜狗 token 不同、标题也改过，
+    # 但原文链接（__biz/mid/idx/sn 或 /s/<id>）相同的就是同一篇；历史近 N 天已采集的同样排除。
+    linked_seen = set(history_links)
+    kept_items = []
+    for it in items:
+        keys = item_link_keys(it)
+        if keys & linked_seen:
+            link_dups += 1
+            continue
+        linked_seen.update(keys)
+        kept_items.append(it)
+    items = kept_items
+
     os.makedirs(CACHE_DIR, exist_ok=True)
     day = now.strftime("%Y-%m-%d")
     data_path = os.path.join(CACHE_DIR, f"{day}.json")
@@ -453,7 +537,13 @@ def main():
             if not isinstance(old, dict) or not isinstance(old.get('items'), list):
                 raise ValueError('既有候选结构无效，保留原文件，本轮未写入')
             have = {norm(i.get("title", "")) for i in old['items']}
-            merged = old['items'] + [i for i in items if norm(i["title"]) not in have]
+            have_links = set()
+            for kept in old['items']:
+                have_links.update(item_link_keys(kept))
+            # 同日合并同样按 标题键 + 链接键 双键排重，不只比标题。
+            merged = old['items'] + [i for i in items
+                                     if norm(i["title"]) not in have
+                                     and not (item_link_keys(i) & have_links)]
             merged.sort(key=lambda x: -x.get("ts", 0))
         for item in merged:
             item.update(body_metadata(item))
@@ -469,7 +559,8 @@ def main():
             if os.path.exists(temporary): os.unlink(temporary)
 
     body_ok = sum(1 for i in items if i.get("body"))
-    print(f"[公众号采集] {day} 窗口{WINDOW_DAYS}天 新候选{len(items)}篇（已排除近{DEDUP_DAYS}天重复）"
+    print(f"[公众号采集] {day} 窗口{WINDOW_DAYS}天 新候选{len(items)}篇（已排除近{DEDUP_DAYS}天标题或链接重复；"
+          f"同链接复现{link_dups}篇）"
           f" 抓正文{body_ok}篇; blocked={blocked_hit}; empty_page={empty_hit}; "
           f"failfast={blocked_failfast}")
     print(f"数据文件: {data_path}")

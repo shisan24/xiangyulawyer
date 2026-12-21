@@ -6,9 +6,64 @@ import importlib.util
 import json
 import os
 import re
+import sqlite3
 from pathlib import Path
 
 QC_SCRIPT=Path(r'[本地路径]')
+AUTHOR_JOB_ID='215b35692183'
+
+
+def _parse_dt(value):
+    try:
+        return datetime.datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def authoring_status(day, home=None):
+    """只读查当日 09:00 出稿段（job 215b35692183）是否仍在 claimed/running。
+
+    仅作接续段判断“出稿段仍在运行、不要误判今日无稿”的依据；executions.db 不可读时
+    返回 available=false、running=false，不阻断原接续逻辑。
+    """
+    info={'job_id':AUTHOR_JOB_ID,'running':False,'source':'executions.db','available':False,
+          'execution_id':None,'status':None,'claimed_at':None,'started_at':None,
+          'finished_at':None,'error':None}
+    try:
+        root=Path(home) if home else Path(os.environ.get('HERMES_HOME') or (Path.home()/'AppData/Local/hermes'))
+        db=root/'cron'/'executions.db'
+        if not db.is_file():
+            info['error']='executions.db 不存在：%s'%db
+            return info
+        con=sqlite3.connect('file:%s?mode=ro'%db.as_posix(),uri=True,timeout=1.0)
+        try:
+            rows=con.execute(
+                'select id,status,claimed_at,started_at,finished_at,error,scheduled_instant '
+                'from executions where job_id=? order by claimed_at desc limit 40',(AUTHOR_JOB_ID,)).fetchall()
+        finally:
+            con.close()
+        info['available']=True
+        tz8=datetime.timezone(datetime.timedelta(hours=8))
+        same=[]
+        for rid,status,claimed,started,finished,error,sched in rows:
+            cdt,sdt=_parse_dt(claimed),_parse_dt(sched)
+            if ((cdt is not None and cdt.astimezone(tz8).date().isoformat()==day)
+                    or (sdt is not None and sdt.astimezone(tz8).date().isoformat()==day)):
+                same.append((rid,status,claimed,started,finished,error))
+        if same:
+            rid,status,claimed,started,finished,error=same[0]
+            info.update(execution_id=rid,status=status,claimed_at=claimed,started_at=started,
+                        finished_at=finished,error=error)
+            if status in ('claimed','running'):
+                ref=_parse_dt(started) or _parse_dt(claimed)
+                now=datetime.datetime.now(tz8)
+                age=(now-ref.astimezone(tz8)).total_seconds() if ref else -1
+                # 全局上限 7200s；超过 7200+600s 的 claimed/running 视为残留状态，不当作仍在运行。
+                if 0<=age<=7800:
+                    info['running']=True
+    except (OSError,sqlite3.Error,ValueError) as exc:
+        info['error']='%s: %s'%(type(exc).__name__,exc)
+    return info
 
 
 def fingerprint(path):
@@ -36,7 +91,10 @@ def inspect_resume(day, ops, *, column='daily', draft=None, draft_dir=None,
         root=Path(draft_dir).resolve()
         try:
             with os.scandir(root) as entries:
-                candidates=sorted(Path(x.path) for x in entries if x.name.lower().endswith('.md') and x.is_file())
+                all_md=sorted(Path(x.path) for x in entries if x.name.lower().endswith('.md') and x.is_file())
+            # 日目录里同时有 文章.md 与渲染生成的 正文.md；有 文章.md 时只认它，避免把生成件当第二稿。
+            preferred=[p for p in all_md if p.name=='文章.md']
+            candidates=preferred if preferred else all_md
         except FileNotFoundError:
             candidates=[]
     else:
@@ -144,5 +202,17 @@ def inspect_resume(day, ops, *, column='daily', draft=None, draft_dir=None,
         lines=log.read_text(encoding='utf-8').splitlines()
     except FileNotFoundError:lines=[]
     result['local_delivery_leads']=[line for line in lines if re.search(r'(?<!\d)'+re.escape(day)+r'(?!\d)',line)]
+    ok_lines=[]
+    for line in lines:
+        s=line.strip()
+        if not s.startswith('- '):continue
+        cells=[c.strip() for c in s[2:].split('|')]
+        if len(cells)>=4 and cells[0]==day and cells[3].lower().startswith('ok'):
+            ok_lines.append(s)
+    # 本地台账已 ok 是“不重复推送”的机械依据；仍不据此声称远端草稿已核或已公开发表。
+    result['already_delivered']=bool(ok_lines)
+    result['already_delivered_lines']=ok_lines
+    result['authoring_job_status']=authoring_status(day)
+    result['authoring_in_progress']=result['authoring_job_status']['running']
     result['delivery_check_required']=True
     return result

@@ -103,6 +103,17 @@ _PAYLOAD_TTL = 60.0
 # 单飞：多路并发轮询在缓存过期时只允许一个线程重建，其余等它算完后直接复用，
 # 避免每个 30s 超时的请求各自触发一次全量重建（雪崩）。
 _PAYLOAD_REBUILD_LOCK = threading.Lock()
+# 状态写入互斥锁（P03）：set_action 的读-改-写整段串行化，避免同进程并发写入互相覆盖。
+_STATE_LOCK = threading.Lock()
+
+
+def _state_version(records: list) -> str:
+    """操作记录的内容版本号（乐观并发校验用）：只由 records 决定，与 updated_at 无关。"""
+    try:
+        blob = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        blob = repr(records)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 
 
 def _hermes_home() -> Path:
@@ -139,7 +150,7 @@ SECTION_KINDS = (
     # 全部兜底成「新增」（实测 73 条里 70 条）。改为词干匹配。
     ("待决策", ("决定", "拍板", "你定", "待定", "待决", "待确认", "待核", "待人工", "冲突")),
     ("进行中", ("进行中", "推进", "办理中")),
-    ("系统", ("技术", "系统账", "运行现状", "覆盖", "来源与版本")),
+    ("系统", ("技术", "系统", "系统账", "运行现状", "覆盖", "来源与版本")),
 )
 
 
@@ -371,7 +382,9 @@ def _category(section: str, text: str) -> str:
     # 时限与已完成按**分节**判定，不看正文有没有法律词：
     # 「批量续封，11-18 届满」不含「执行/起诉」这类词，被判进「其他」后就不置顶，
     # 结果最该先看的期限掉到列表中间。
-    if kind in ("已完成", "时限"):
+    # 系统分节同理：运行现状/覆盖/来源与版本本来就可能不含法律词，必须保留「系统」
+    # 分类，不能因 _is_legal 回流到「其他」。
+    if kind in ("已完成", "时限", "系统"):
         return kind
     if not _is_legal(text):
         return "其他"
@@ -943,13 +956,14 @@ def _load_state() -> tuple[list, str | None]:
     return records, None
 
 
-def _save_state(records: list) -> None:
+def _save_state(records: list) -> str:
     """唯一临时名 + 原子替换 + 失败清理；保存失败抛 RuntimeError（不静默丢状态）。
 
     保存前先做**记录清理**（2026-10-19 R9）：state.json 只增不减——完成的条目会一直留着，
     新格式提要的条目文本又长（>500 字符），文件会持续膨胀（现 64KB/61 条），
     每次读取都要解析它。清理规则保守：只丢「非标星的 done/deleted 且超过保留期」，
     未办/稍后/标星一律保留；被丢弃的记录追加到 state-pruned.json 留档，可人工回退。
+    返回实际落盘记录的内容版本号（P03）。
     """
     records, dropped = _prune_records(records)
     if dropped:
@@ -971,6 +985,7 @@ def _save_state(records: list) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+    return _state_version(records)
 
 
 PRUNED_PATH = STATE_PATH.with_name("state-pruned.json")
@@ -1074,15 +1089,24 @@ def _find_record_full(nk: str, text: str, records: list, rid: str = ""):
             return rec, "exact"
     fp = _fingerprint(text)
     if fp:
+        # P03：记录匹配同样不得跨主体——双方都能认出主体且不同时跳过（认不出主体时保留旧行为）。
+        item_subj = _subject_of(text)
+
+        def _subject_ok(rec_text: str) -> bool:
+            rec_subj = _subject_of(rec_text)
+            return not (item_subj and rec_subj and item_subj != rec_subj)
+
         # 先找指纹**完全相同**的（同一事项只换了标点/日期表述），再退到相似判据。
         # 顺序反过来会先撞上语义无关的旧记录：实测「批量调查令回复期」被匹配到
         # 「三件对外文书收口…」，于是"已办过"的判定与后续"有没有新事实"全部比错对象。
         for rec in records:
-            if _fingerprint(str(rec.get("text") or "")) == fp:
+            rec_text = str(rec.get("text") or "")
+            if _fingerprint(rec_text) == fp and _subject_ok(rec_text):
                 return rec, "fingerprint_equal"
         for rec in records:
-            rfp = _fingerprint(str(rec.get("text") or ""))
-            if rfp and _fp_similar(fp, rfp):
+            rec_text = str(rec.get("text") or "")
+            rfp = _fingerprint(rec_text)
+            if rfp and _fp_similar(fp, rfp) and _subject_ok(rec_text):
                 return rec, "fingerprint"
     # 第三级：同主体＋同事项词，且对方已勾完成——只用于「已办过的不再推」，
     # 不参与待办之间的合并，因此不会把两条独立待办压成一条。
@@ -1141,6 +1165,7 @@ def build_payload() -> dict:
     else:
         days = md_days
     records, state_err = _load_state()
+    state_version = _state_version(records)
     today = _today_local()
     pending, seen = [], []
     merged_fp: list[tuple[str, dict]] = []
@@ -1190,9 +1215,11 @@ def build_payload() -> dict:
             fp = _fingerprint(it["text"])
             subj = str(it.get("subject_raw") or "") or _subject_of(it["text"])
             prev = None
-            if fp:
+            # P03：指纹相似合并必须 subject 非空且相等——同名不同案（不同主体）的提要素材
+            # 即使指纹字面相同也各自独立，不得串案合并。
+            if fp and subj:
                 for known_fp, known_item in merged_fp:
-                    if _fp_similar(fp, known_fp):
+                    if known_item.get("subject") == subj and _fp_similar(fp, known_fp):
                         prev = known_item
                         break
             if prev is None and subj:
@@ -1203,8 +1230,18 @@ def build_payload() -> dict:
                         prev = known_item
                         break
             if prev is not None:
-                prev["first_seen"] = day["date"]
-                prev["seen_days"] = int(prev.get("seen_days") or 1) + 1
+                # P03：seen_days 按“不同日期”计，同日重复只增加 merged_count，不再把 1 天算成多天。
+                seen_dates = [str(x) for x in (prev.get("_seen_dates") or []) if x]
+                d = str(day["date"] or "")
+                if not seen_dates:
+                    base_seen = str(prev.get("first_seen") or prev.get("date") or "")
+                    if base_seen:
+                        seen_dates.append(base_seen)
+                if d and d not in seen_dates:
+                    seen_dates.append(d)
+                    prev["first_seen"] = min(seen_dates)
+                    prev["seen_days"] = len(seen_dates)
+                prev["_seen_dates"] = seen_dates
                 prev["merged_count"] = int(prev.get("merged_count") or 0) + 1
                 # 合并进已有条目时，仍要保留「这条此前办过」的标注——否则用户看不到新诉求
                 # 挂在哪条已办事项上（R5 端到端用例抓到的回归）。
@@ -1219,6 +1256,7 @@ def build_payload() -> dict:
                 "state": "open" if done_like else state,
                 "important": important,
                 "first_seen": day["date"], "seen_days": 1,
+                "_seen_dates": [day["date"]],
                 "done_like": done_like,
                 "done_at": str(rec.get("at") or "")[:10] if done_like else "",
             }
@@ -1378,6 +1416,9 @@ def build_payload() -> dict:
 
         return out
 
+    for it in pending:
+        it.pop("_seen_dates", None)
+
     return {
         "pending": pending,
         "focus": _pick_focus(),
@@ -1393,6 +1434,8 @@ def build_payload() -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         # 操作记录读不出时如实告知（面板可据此提示），不把坏状态当成"没有记录"
         "state_error": state_err,
+        # P03：操作记录内容版本号；面板写回时带回，服务端发现不一致即拒写
+        "state_version": state_version,
         # 主体分组（第二次优化）：同案多条折叠，前端按 ids 归组；未命中主体的条目各自平铺
         "groups": groups,
         # 被挡在列表外的残片/过程陈述条数（面板显示「另有 N 条过程记录」）
@@ -1445,9 +1488,16 @@ class ActionBody(BaseModel):
     category: str = ""
     date: str = ""
     id: str = ""          # 面板读到的稳定标识（sha1(归一化文本)[:10]），用于精确定位
+    version: str = ""     # 可选：面板读到的 state_version；提供且不符时拒绝写入（旧调用可不传）
 
 
 def set_action(body) -> dict:
+    # P03：整段读-改-写持互斥锁，避免同进程并发请求互相覆盖操作记录。
+    with _STATE_LOCK:
+        return _set_action_locked(body)
+
+
+def _set_action_locked(body) -> dict:
     text = str(body.text or "").strip()
     action = str(body.action or "").strip()
     if not text or action not in ("done", "later", "delete", "open", "important", "normal"):
@@ -1458,6 +1508,16 @@ def set_action(body) -> dict:
     if state_err:
         # 状态读不出时不得当空集合继续写：否则会把既有操作记录整体覆盖掉
         return {"ok": False, "error": f"操作记录不可读（{state_err}），本次未写入"}
+    current_version = _state_version(records)
+    expected_version = str(getattr(body, "version", "") or "").strip()
+    if expected_version and expected_version != current_version:
+        # 旧快照写回的新状态会覆盖其间已发生的别的操作：带了版本号且不一致就拒写。
+        return {
+            "ok": False,
+            "error": "操作记录已变化（版本不一致），请刷新后重试",
+            "conflict": True,
+            "state_version": current_version,
+        }
     rec, level = _find_record_full(nk, text, records, rid)
 
     if action in ("important", "normal"):        # 标星 / 取消标星
@@ -1472,14 +1532,15 @@ def set_action(body) -> dict:
         elif not flag and str(rec.get("state") or "open") == "open":
             # 只是为标星而存在的记录：取消标星后直接清掉，不留无用记录
             records = [r for r in records if r is not rec]
-            _save_state(records)
-            return {"ok": True, "state": "open", "important": False}
+            new_version = _save_state(records)
+            return {"ok": True, "state": "open", "important": False, "state_version": new_version}
         rec["important"] = flag
         rec["text"] = text
         if body.category:
             rec["category"] = body.category
-        _save_state(records)
-        return {"ok": True, "state": str(rec.get("state") or "open"), "important": flag}
+        new_version = _save_state(records)
+        return {"ok": True, "state": str(rec.get("state") or "open"), "important": flag,
+                "state_version": new_version}
 
     if action == "open":
         if rec is not None and rec.get("important"):
@@ -1488,8 +1549,8 @@ def set_action(body) -> dict:
             rec["text"] = text
         else:
             records = [r for r in records if r is not rec]
-        _save_state(records)
-        return {"ok": True, "state": "open"}
+        new_version = _save_state(records)
+        return {"ok": True, "state": "open", "state_version": new_version}
     state = {"done": "done", "later": "later", "delete": "deleted"}[action]
     if rec is not None:
         rec["state"] = state
@@ -1503,8 +1564,8 @@ def set_action(body) -> dict:
             "at": datetime.now(timezone.utc).isoformat(),
             "date": str(body.date or ""), "category": str(body.category or "其他"),
         })
-    _save_state(records)
-    return {"ok": True, "state": state}
+    new_version = _save_state(records)
+    return {"ok": True, "state": state, "state_version": new_version}
 
 
 # ── 路由 ─────────────────────────────────────────────────────────────

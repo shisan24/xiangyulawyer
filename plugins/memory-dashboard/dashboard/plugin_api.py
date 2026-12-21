@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -31,6 +32,16 @@ router = APIRouter()
 LIMITS_DEFAULT = {"MEMORY.md": 10000, "USER.md": 6000}
 # 检查阈值与 memory_preflight.py（cron 前置巡检）保持一致：超过 quota*RATIO 触发核查
 CHECK_RATIO = 0.85
+
+
+def _usage_pct(chars: int, quota: int) -> float:
+    """One-decimal percentage rounded half-up (94.85 -> 94.9, not banker's 94.8)."""
+    if quota <= 0:
+        return 0.0
+    value = (Decimal(chars) * Decimal(100) / Decimal(quota)).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP
+    )
+    return float(value)
 
 
 def _hermes_home() -> Path:
@@ -116,7 +127,7 @@ def _memory_stats() -> dict:
             "threshold": threshold,
             "over_threshold": len(norm) > threshold,
             "blocks": len(blocks),
-            "pct": round(len(norm) / quota * 100, 1),
+            "pct": _usage_pct(len(norm), quota),
             "mtime": datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(),
         }
     return out

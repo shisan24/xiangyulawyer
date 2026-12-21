@@ -14,8 +14,12 @@
   外部文档不报；归档副本 workbench-v2 跳过），并补 SKILL.md 内裸文件名链接的假阴性。
 - v3.6（2026-11-11）：同上维度补精度规则——以 ../ 开头的链接目标按所在目录解析
   失败后再试技能根（references 下确有按技能根写的既有约定）；真实库实测只消除该 1 条。
+- v3.7（2026-12-06）：四类引用维度补「盘符绝对路径」分支——[本地路径] 与 [本地路径] 按文件系统直接核存在性，
+  存在即放行、缺失照报；旧版前缀正则不含冒号，盘符被切掉，真实存在的运行期脚本被误判为断链。
+  与 canonical 同版本号、同规则。
 输出：=== 复检（v3.3 四类引用+frontmatter+desc）: N 个问题 === + 逐条问题行。
-"""
+
+v3.8（2026-12-20）：盘符分支保留占位符与示例排除的先行顺序，真实存在及真实缺失路径仍分别核验。"""
 import os, re, sys
 sys.stdout.reconfigure(encoding="utf-8")
 try:
@@ -486,6 +490,21 @@ for rel in sorted(set(skill_dirs.values())):
                 continue
             if re.search(r"(?:如|例如|比如|譬如|e\.g\.)\s*[`\[]?$", t[max(0, m.start()-8):m.start()]):
                 continue
+            # 绝对盘符路径（[本地路径] 或 [本地路径]）不是技能内相对引用：按文件系统直接核存在性，缺失照报。
+            # v3.7（2026-12-06）：原来的前缀正则不含冒号，盘符被切掉，真实存在的运行期脚本因此被判成断链
+            # （实测 contract-review-delivery 的 lawyer-os/scripts/material_read_gate_check.py）。
+            _pre = t[:m.start()]
+            _cut = max(_pre.rfind(ch) for ch in (' ', '\u3000', '`', '"', "'", '(', '\uff08'))
+            _seg = _pre[_cut + 1:]
+            if (len(_seg) >= 3 and _seg[1] == ':' and _seg[0].isalpha()
+                    and _seg[2] in '/\\'):
+                # Examples require a standalone leading label for this complete absolute path.
+                if re.search(r'(?:^|\n)\s*(?:如|例如|比如|譬如|e[.]g[.])\s*[:：,，]?\s*$', _pre[:_cut]):
+                    continue
+                _abspath = _seg.replace('\\', '/').rstrip('/') + '/' + dirname + '/' + ref
+                if not os.path.exists(_abspath):
+                    issues.append(f"[broken-{dirname}] {name} → {dirname}/{ref}")
+                continue
             # 排除源码/库外路径引用（apps/、packages/、src、node_modules、examples、docs、website/ 等前缀）
             if re.search(r"(?:^|/)(?:apps|packages|src|node_modules|examples|docs|website)/", _prefix):
                 continue
@@ -548,7 +567,7 @@ issues = _unique
 _support_count = sum(1 for _i in issues if _i.startswith("[broken-support-link]"))
 if _support_count:
     print(f"=== 其中支撑文件链接: {_support_count} ===")
-print(f"=== 复检（v3.6 四类引用+支撑文件链接+frontmatter+desc）: {len(issues)} 个问题 ===")
+print(f"=== 复检（v3.8 四类引用+支撑文件链接+frontmatter+desc）: {len(issues)} 个问题 ===")
 for i in issues:
     print(" ", i)
 print("DONE")

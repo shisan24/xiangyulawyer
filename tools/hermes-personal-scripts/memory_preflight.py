@@ -20,6 +20,11 @@ v2 修正上一版的四个语义缺陷（由 09-30 独立核查发现并经复�
 调度器约定：只输出**一行 JSON**，`{"wakeAgent": false}` 才跳过模型。
 退出码：0 流程正常；2 本地源读取失败（明确失败，不得当成"无需处理"）。
 
+v2.7（2026-12-20）：① 恢复默认 08:00–22:00 时段门禁（`DAY_WINDOW` 默认 (8,22)，
+   可用环境变量 `HERMES_PREFLIGHT_DAY_WINDOW` 覆盖，如 `8-22`／`0-24`；无效回默认）；
+   ② J02 同源冲突停写：J02 offload state 有 emitted 未 deleted 且该条目仍在当前
+   MEMORY.md 时，输出 `action=hold_offload_conflict` 且不写任何状态文件。
+
 测试接缝（仅测试用）：设 HERMES_PREFLIGHT_DOCTOR_JSON 时，直接以该文本作为 doctor 输出。
 """
 from __future__ import annotations
@@ -27,17 +32,31 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-HERMES = Path(os.environ.get("HERMES_HOME") or r"[本地路径]")
+
+def _resolve_hermes_home() -> Path:
+    """与 J02 两脚本同一解析顺序：HERMES_HOME -> LOCALAPPDATA/hermes -> [本地路径]。"""
+    raw = (os.environ.get("HERMES_HOME") or "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local:
+        return Path(local) / "hermes"
+    return Path.home() / "AppData" / "Local" / "hermes"
+
+
+HERMES = _resolve_hermes_home()
 MEM = HERMES / "memories"
 STATUS = HERMES / "cron" / "lawyer-status"
 STATE = STATUS / "memory-preflight.json"
 RECEIPT = STATUS / "memory-governance-receipt.json"
+OFFLOAD_STATE = STATUS / "memory-offload-state.json"
 LIMITS_DEFAULT = {"MEMORY.md": 6000, "USER.md": 3000}
 
 
@@ -91,7 +110,22 @@ def load_limits():
 
 LIMITS = load_limits()
 RATIO = 0.85
-DAY_WINDOW = (0, 24)          # 全天可唤醒（2026-11-27 用户定：夜里是干活黄金时间，原 08:00–22:00 门禁关闭）
+DEFAULT_DAY_WINDOW = (8, 22)  # 默认 08:00–22:00（北京时间）；2026-12-20 恢复时段门禁
+_DAY_WINDOW_RE = re.compile(r"^\s*(\d{1,2})(?::\d{2})?\s*[-~–—]\s*(\d{1,2})(?::\d{2})?\s*$")
+
+
+def parse_day_window(raw) -> tuple[int, int]:
+    """解析 HERMES_PREFLIGHT_DAY_WINDOW（如 '8-22'、'08:00-22:00'、'0-24'）；无效回默认 08–22。"""
+    if isinstance(raw, str) and raw.strip():
+        m = _DAY_WINDOW_RE.match(raw)
+        if m:
+            start, end = int(m.group(1)), int(m.group(2))
+            if 0 <= start < end <= 24:
+                return (start, end)
+    return DEFAULT_DAY_WINDOW
+
+
+DAY_WINDOW = parse_day_window(os.environ.get("HERMES_PREFLIGHT_DAY_WINDOW"))
 WAKE_RETRY_AFTER = 1800       # 请求后 30 分钟未见完成回执，允许再次唤醒
 MAX_WAKES_PER_DAY = 4         # 同一问题指纹每日最多唤醒次数
 OK_RESULTS = {"ok", "registered", "pass", "healthy", ""}
@@ -202,6 +236,48 @@ def save_json(p: Path, data: dict) -> None:
 def in_window(now: float) -> bool:
     h = int(time.strftime("%H", time.localtime(now)))
     return DAY_WINDOW[0] <= h < DAY_WINDOW[1]
+
+
+def offload_conflict():
+    """J02 同源冲突：J02 记忆分流入库与本任务共用 MEMORY.md。
+
+    offload state 里有 emitted 未 deleted 的条目、且该条目当前仍在 MEMORY.md 时，
+    说明 J02 正持有同源待核验状态；J06 本轮只输出 hold、不写任何状态文件。
+    仅当 pending 标签已不在 MEMORY.md（历史改名/换块遗留）才不阻塞。
+    状态文件存在但不可读/结构无效时同样按冲突避让（无法证明无冲突）。
+    """
+    if not OFFLOAD_STATE.exists():
+        return None
+    try:
+        data = json.loads(OFFLOAD_STATE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+        return {"pending": None, "reason": f"J02 offload 状态不可读（{type(exc).__name__}）"}
+    if not isinstance(data, dict):
+        return {"pending": None, "reason": "J02 offload 状态结构无效"}
+    emitted = data.get("emitted", {})
+    deleted = data.get("deleted", [])
+    if not isinstance(emitted, dict) or not isinstance(deleted, list):
+        return {"pending": None, "reason": "J02 offload 状态字段无效"}
+    deleted_set = set(x for x in deleted if isinstance(x, str))
+    pending = [k for k in emitted if isinstance(k, str) and k not in deleted_set]
+    if not pending:
+        return None
+    try:
+        raw = (MEM / "MEMORY.md").read_bytes().decode("utf-8")
+        labels = set()
+        for block in re.split(r"\r?\n§\r?\n", raw):
+            for line in block.splitlines():
+                if line.strip():
+                    labels.add(line.strip())
+                    break
+    except (OSError, UnicodeError) as exc:
+        return {"pending": len(pending),
+                "reason": f"J02 offload 待核验条目存在且 MEMORY 标签不可核（{type(exc).__name__}）"}
+    live_pending = [k for k in pending if k in labels]
+    if live_pending:
+        return {"pending": len(live_pending),
+                "reason": f"J02 记忆分流入库有 {len(live_pending)} 条已吐字未核验/未摘除条目仍在当前 MEMORY.md（双线同源写冲突）"}
+    return None
 
 
 def _exe_candidates() -> list[str]:
@@ -364,6 +440,14 @@ def emit(payload: dict, code: int = 0) -> int:
 def main() -> int:
     now = time.time()
     today = time.strftime("%Y-%m-%d", time.localtime(now))
+    # J02 同源冲突优先判定：此时尚未触碰/改写任何状态文件，保证冲突时零写。
+    conflict = offload_conflict()
+    if conflict:
+        return emit({"wakeAgent": False, "local": "skipped", "action": "hold_offload_conflict",
+                     "result": "hold_offload_conflict",
+                     "offload_pending": conflict.get("pending"),
+                     "reason": (conflict.get("reason") or "J02 同源冲突")
+                               + "；本轮停写不唤醒，待 J02 收口（emitted 已 deleted）后重跑"})
     # 状态损坏不能当"首次空态"：留唯一证据副本后，本轮不发起模型分析
     # （预算与请求记录未知时唤醒会绕开每日上限）。
     state_broken = False

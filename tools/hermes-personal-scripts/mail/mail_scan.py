@@ -300,6 +300,7 @@ def _scan(folder: str, since_hours: int, use_state: bool, limit: int,
             sender_name, sender_addr = parseaddr(decode_hdr(hdr.get("From")))
 
             snippet, attachments, saved_files = "", [], []
+            body_fetched = False
             need_full = bool(size) and (
                 size <= int(CFG.get("max_fetch_bytes", 300000))
                 or (save_attachments and size <= int(CFG.get("max_attachment_fetch_bytes", 20000000)))
@@ -307,6 +308,7 @@ def _scan(folder: str, since_hours: int, use_state: bool, limit: int,
             if need_full:
                 typ2, raw2 = conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
                 if typ2 == "OK" and raw2 and isinstance(raw2[0], tuple):
+                    body_fetched = True
                     msg = email.message_from_bytes(raw2[0][1], policy=email.policy.default)
                     snippet, att_parts = body_snippet(msg)
                     attachments = [n for n, _ in att_parts]
@@ -336,6 +338,7 @@ def _scan(folder: str, since_hours: int, use_state: bool, limit: int,
                 "size": size,
                 "attachments": attachments,
                 "saved_attachments": saved_files,
+                "body_fetched": body_fetched,
                 "snippet": snippet,
                 "group": classify(subject, sender_addr, snippet),
                 "folder": folder,
@@ -405,6 +408,10 @@ def _receipt_line(item) -> "str | None":
 
 
 REGISTERED_STATES = {"checks_passed", "qa_passed", "delivered", "completed", "declined"}
+# 无附件邮件不是“未收到回执”，而是没有需要审查的附件对象：逐封登记时同样计入送达，
+# 否则 dirs=[]→no_receipt 会让它永远留在 pending、把 last_delivered_uid 永久卡死并每轮重复补报。
+NO_ATTACHMENT_STATE = "delivered_no_attachment"
+DELIVERED_STATES = REGISTERED_STATES | {NO_ATTACHMENT_STATE}
 
 
 def _receipt_state(folder_path):
@@ -433,10 +440,32 @@ def _receipt_state(folder_path):
     return "stale:" + str(vs)
 
 
+def _no_attachment_verified(item) -> bool:
+    """是否可确认这封邮件确实没有附件（而不是没取正文/没保存附件）。
+
+    新扫描写入 body_fetched；旧 pending 项没有该字段时，只在体积不超过
+    max_fetch_bytes（正常扫描会取全文）且无附件名时按无附件处理，宁保守不误登记。
+    """
+    if item.get("body_fetched") is not None:
+        return bool(item.get("body_fetched"))
+    try:
+        size = int(item.get("size") or 0)
+    except (TypeError, ValueError):
+        return False
+    try:
+        limit = int(CFG.get("max_fetch_bytes", 300000) or 300000)
+    except (TypeError, ValueError):
+        limit = 300000
+    return 0 <= size <= limit
+
+
 def commit_per_item(entry):
     """逐封登记：只把已有终态回执的邮件计入送达，其余留待送达。
 
     幂等：同一封重复运行不会重复登记；只保留未登记项，位点推进到未登记项之前。
+    无附件且已确认取过正文（或旧 pending 小体积件）按 delivered_no_attachment 登记，
+    避免 dirs=[] 永远判 no_receipt 卡住送达位点；有附件名但未保存附件则判
+    no_saved_attachments 留在 pending，仍需人工指定目录/回执。
     """
     delivered = int(entry.get("last_delivered_uid", 0) or 0)
     pending = [x for x in (entry.get("pending") or []) if int(x.get("uid", 0) or 0) > delivered]
@@ -447,6 +476,8 @@ def commit_per_item(entry):
         if item.get("answered"):
             registered.append({
                 "uid": item.get("uid"), "state": "answered_closed",
+                "subject": item.get("subject", ""),
+                "snippet": str(item.get("snippet") or "")[:200],
                 "folders": [Path(p).parent.name for p in (item.get("saved_attachments") or []) if p],
                 "folder_states": ["answered" for _ in (item.get("saved_attachments") or [])],
             })
@@ -455,17 +486,23 @@ def commit_per_item(entry):
         # 就把整封记为已送达，其余附件未处理也不会再提醒（2026-10-24 复核 C07）。
         dirs = list(dict.fromkeys(Path(p).parent for p in (item.get("saved_attachments") or []) if p))
         states = [_receipt_state(d) for d in dirs]
-        if not dirs:
-            state = None
-        elif all(s in REGISTERED_STATES for s in states):
-            state = states[0] if len(set(states)) == 1 else "completed"
+        if dirs:
+            if all(s in REGISTERED_STATES for s in states):
+                state = states[0] if len(set(states)) == 1 else "completed"
+            else:
+                pend = [d.name for d, s in zip(dirs, states) if s not in REGISTERED_STATES]
+                state = "partial:" + ",".join(pend)
+        elif not (item.get("attachments") or []):
+            state = (NO_ATTACHMENT_STATE if _no_attachment_verified(item)
+                     else "unverified_no_attachment")
         else:
-            pend = [d.name for d, s in zip(dirs, states) if s not in REGISTERED_STATES]
-            state = "partial:" + ",".join(pend)
+            state = "no_saved_attachments"
         row = {"uid": item.get("uid"), "state": state or "no_receipt",
+               "subject": item.get("subject", ""),
+               "snippet": str(item.get("snippet") or "")[:200],
                "folders": [d.name for d in dirs],
                "folder_states": [s or "no_receipt" for s in states]}
-        (registered if state in REGISTERED_STATES else remaining).append(row)
+        (registered if state in DELIVERED_STATES else remaining).append(row)
     keep = {r["uid"] for r in remaining}
     entry["pending"] = [x for x in pending if x.get("uid") in keep]
     if remaining:

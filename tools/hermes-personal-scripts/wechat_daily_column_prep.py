@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # © 2026 xiangyulawyer · github.com/shisan24/xiangyulawyer · 未经许可不得转载，引用请署名
 """公众号预备材料。默认只读；选题前应再次运行此入口。"""
-import argparse, datetime, hashlib, json, os, re, sys
+import argparse, datetime, hashlib, json, os, re, sys, time
 from pathlib import Path
 BRIEF_DIR = r'[本地路径]'
 OPS = r'[本地路径]'
@@ -92,16 +92,35 @@ def main():
     ap.add_argument('--digest')
     ap.add_argument('--qa-a')
     ap.add_argument('--qa-b')
+    ap.add_argument('--wait-author',type=int,default=0,help='仅用于 --resume：无稿且 09:00 出稿段仍在运行时，最多等待的秒数；期间重查接续状态')
     a=ap.parse_args()
     try:
         datetime.date.fromisoformat(a.date)
+        if a.wait_author<0:raise ValueError('--wait-author 不能为负数')
+        if a.wait_author and not a.resume:raise ValueError('--wait-author 只能与 --resume 同用')
         if a.resume:
             if a.record_completion:raise ValueError('只读接续不能同时写上游完成记录')
             from article_resume import inspect_resume
-            result=inspect_resume(a.date,a.ops,column=a.column,draft=a.resume_draft,
-                                  draft_dir=a.resume_draft_dir,title=a.title,digest=a.digest,
-                                  qa_a=a.qa_a,qa_b=a.qa_b)
-            result['upstream_completion_verified']=completion_valid(a.date,a.brief_dir)
+            def resume_once():
+                result=inspect_resume(a.date,a.ops,column=a.column,draft=a.resume_draft,
+                                      draft_dir=a.resume_draft_dir,title=a.title,digest=a.digest,
+                                      qa_a=a.qa_a,qa_b=a.qa_b)
+                result['upstream_completion_verified']=completion_valid(a.date,a.brief_dir)
+                return result
+            started=time.monotonic(); result=resume_once(); timed_out=False
+            if a.wait_author and not result.get('draft_ready') and result.get('authoring_in_progress'):
+                poll=float(os.environ.get('HERMES_AUTHOR_WAIT_POLL','15'))
+                deadline=started+a.wait_author
+                while time.monotonic()<deadline:
+                    time.sleep(max(0.05,min(poll,max(0.0,deadline-time.monotonic()))))
+                    result=resume_once()
+                    if result.get('draft_ready') or not result.get('authoring_in_progress'):
+                        break
+                else:
+                    timed_out=not result.get('draft_ready') and bool(result.get('authoring_in_progress'))
+            result['author_wait']={'requested_seconds':a.wait_author,
+                                   'waited_seconds':round(time.monotonic()-started,2),
+                                   'timed_out':timed_out}
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if a.record_completion: record_completion(a.date,a.brief_dir)
         print(build_materials(a.date,a.brief_dir,a.ops))
